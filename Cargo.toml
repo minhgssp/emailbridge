@@ -1,0 +1,36 @@
+[workspace]
+members = ["crates/emailbridge-core", "crates/emailbridge-server"]
+resolver = "2"
+
+[workspace.package]
+version = "4.2.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/minhgssp/emailbridge"
+description = "Zero-Trust Local Gmail SQLite Bridge Daemon, Bulk Triage UI, and AI Agent Skill"
+
+[workspace.dependencies]
+tokio = { version = "=1.54.1", features = ["full"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+rusqlite = { version = "=0.32.1", features = ["bundled", "backup"] }
+r2d2 = "=0.8.10"
+r2d2_sqlite = "=0.25.0"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
+aes-gcm = { version = "=0.10.3", features = ["stream"] }
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+subtle = "=2.6.1"
+argon2 = "=0.5.3"
+secrecy = "=0.10.3"
+governor = "=0.8.1"
+thiserror = "=2.0.21"
+async-trait = "=0.1.92"
+tracing = "=0.1.44"
+uuid = { version = "=1.29.3", features = ["v4"] }
+base64 = "=0.22.1"
+hex = "=0.4.3"
+regex = "=1.13.2"
+url = "=2.5.9"
+rand = "=0.8.8"
+percent-encoding = "2"

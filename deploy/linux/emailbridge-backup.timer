@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Encrypted Backup Timer for EmailBridge v4.2.0
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=5m
+Persistent=true
+Unit=emailbridge-backup.service
+
+[Install]
+WantedBy=timers.target

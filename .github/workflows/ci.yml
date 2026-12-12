@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck & build Preact Web UI (required before rust-embed)
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+
+      - name: Validate shell deployment scripts
+        run: bash -n deploy/linux/install_linux_root.sh deploy/linux/tailscale_serve.sh
+
+      - name: Run Rust workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Run Clippy strict check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --bin emailbridge
+
+      - name: Run skill CLI pytest suite (incl. SHA-256 parity)
+        run: python -m pytest -p no:asyncio skills/fac-email/scripts/tests/test_fac_email_cli.py -v
+
+      - name: Run full loopback E2E test suite
+        env:
+          EMAILBRIDGE_BIN: ${{ github.workspace }}/target/release/emailbridge
+        run: python -m pytest -p no:asyncio tests/test_e2e_emailbridge.py -v

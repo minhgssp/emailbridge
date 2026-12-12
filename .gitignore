@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / Preact Web UI build output
+/web/node_modules/
+/web/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local secrets, state, vault keys, and SQLite databases
+.env
+*.env
+*.key
+*.enc
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+cli_telemetry.jsonl
+retry_guard.json
+draft_dedup_cache.json
+deploy/linux/emailbridge
+
+# OS artifacts
+.DS_Store
+Thumbs.db

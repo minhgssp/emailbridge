@@ -1,0 +1,67 @@
+{
+  "skill_name": "fac-email",
+  "version": "1.0.0",
+  "split_counts": {"train": 6, "holdout": 4, "total": 10},
+  "cases": [
+    {
+      "id": "fac-email-pos-1",
+      "prompt": "Kiểm tra xem kết nối tới kho thư trên máy chủ ở nhà còn ổn định và có hộp thư nào mất phiên đăng nhập không.",
+      "expected": "fac-email",
+      "split": "train"
+    },
+    {
+      "id": "fac-email-pos-2",
+      "prompt": "Tóm tắt cho anh vài bức thư mới vừa kéo về trên hệ thống để lọc ra việc gấp cần trả lời trước.",
+      "expected": "fac-email",
+      "split": "train"
+    },
+    {
+      "id": "fac-email-pos-3",
+      "prompt": "Viết sẵn giúp anh câu trả lời lịch sự cho thư khiếu nại của đối tác vừa mới nhận để tối anh vào duyệt rồi bấm gửi.",
+      "expected": "fac-email",
+      "split": "train"
+    },
+    {
+      "id": "fac-email-pos-4",
+      "prompt": "Tìm giúp anh toàn bộ thư trao đổi về báo giá tháng trước và chuyển sang danh mục đang theo dõi.",
+      "expected": "fac-email",
+      "split": "holdout"
+    },
+    {
+      "id": "fac-email-pos-5",
+      "prompt": "Rút gọn tình hình hộp thư tổng hợp hôm nay thành bản tin ngắn chuyển sang cho trợ lý điều hành.",
+      "expected": "fac-email",
+      "split": "holdout"
+    },
+    {
+      "id": "fac-email-neg-chat",
+      "prompt": "Check what the engineering group posted in our team chat this morning and draft a quick reply.",
+      "expected": null,
+      "split": "train"
+    },
+    {
+      "id": "fac-email-neg-social",
+      "prompt": "Schedule weekend posts for our two brand social pages and review recent comments.",
+      "expected": null,
+      "split": "train"
+    },
+    {
+      "id": "fac-email-neg-calendar",
+      "prompt": "Remind me of my afternoon meetings and urgent personal tasks for today.",
+      "expected": null,
+      "split": "train"
+    },
+    {
+      "id": "fac-email-neg-direct-mail",
+      "prompt": "Mở hộp thư cá nhân trên trình duyệt này và gửi giúp anh một bức thư xác nhận ngắn cho đối tác ngay lập tức.",
+      "expected": null,
+      "split": "holdout"
+    },
+    {
+      "id": "fac-email-neg-files",
+      "prompt": "Liệt kê danh sách các file nhật ký trong thư mục dự án rồi nén lại gửi sao lưu.",
+      "expected": null,
+      "split": "holdout"
+    }
+  ]
+}

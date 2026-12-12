@@ -1,0 +1,32 @@
+[Unit]
+Description=EmailBridge v4.2.0 Encrypted Stream Backup and Offsite Rsync
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/emailbridge/master.key
+ConditionPathExists=/var/lib/emailbridge/credential_vault.enc
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+User=emailbridge
+Group=tailscale
+LoadCredential=vault_key:/etc/emailbridge/master.key
+StateDirectory=emailbridge
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/emailbridge /var/backups/emailbridge
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=emailbridge-backup
+EnvironmentFile=-/etc/emailbridge/backup.env
+ExecStart=/usr/local/bin/emailbridge backup --data-dir /var/lib/emailbridge --backup-dir /var/backups/emailbridge
+ExecStartPost=/bin/sh -c 'if [ -n "${EMAILBRIDGE_RSYNC_TARGET:-}" ]; then rsync -a --chmod=F600 --include="*.enc" --exclude="*" /var/backups/emailbridge/ "${EMAILBRIDGE_RSYNC_TARGET}/"; fi'
