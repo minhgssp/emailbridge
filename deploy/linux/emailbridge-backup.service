@@ -1,5 +1,5 @@
 [Unit]
-Description=EmailBridge v4.2.0 Encrypted Stream Backup and Offsite Rsync
+Description=EmailBridge v4.3.0 Encrypted Stream Backup and Offsite Rsync
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/emailbridge/master.key

@@ -3,12 +3,16 @@
 ## Supported Version
 | Version | Status |
 | :--- | :--- |
-| `4.2.x` (`PRAGMA user_version = 3`) | Actively maintained |
+| `4.3.x` (`PRAGMA user_version = 5`) | Actively maintained |
+| `4.2.x` (`PRAGMA user_version = 3`) | Superseded (upgrade to `4.3.x` + `rotate-ai-tokens`) |
 
 ## Security Boundaries by Design
 
-1. **Dual-Role Authentication (`crates/emailbridge-server/src/http/auth_mw.rs`)**
-   - **AI Agent (`Authorization: Bearer <AI_AGENT_TOKEN>`):** Verified using SHA-256 constant-time equality (`subtle::ConstantTimeEq`) against the hashed credential in `credential_vault.enc`. Protected by `bearer_limiter` (`5` consecutive failures lock out `900s` with `429 Too Many Requests`). Strictly blocked (`403 Forbidden`) from deleting messages, mutating system labels, batch-triaging, modifying drafts via `PATCH`, approving sends, toggling the kill-switch, or completing OAuth flows.
+1. **Dual-Token AI Isolation, 3-Route SendPolicy & CEO Auth (`crates/emailbridge-server/src/http/auth_mw.rs`)**
+   - **Dual AI Tokens (`Authorization: Bearer <token>`):** Verified via SHA-256 constant-time equality (`subtle::ConstantTimeEq`) against hashed credentials in `credential_vault.enc` and guarded by `bearer_limiter` (`5` consecutive failures lock out `900s` with `429 Too Many Requests`).
+     - `AI_INTERACTIVE_TOKEN` (`eb_ai_int_...`): Interactive chat sessions (`--token-role interactive`); allowed to use `chat_confirm_standard` only when the CEO Web toggle is explicitly enabled (`>= 3s` cooldown, exact `content_sha256` TOCTOU lock, `5/h` cap).
+     - `AI_BACKGROUND_TOKEN` (`eb_ai_bg_...`, or legacy `AI_AGENT_TOKEN`): Fail-closed background token (`403 non_interactive_denied` on `chat_confirm_standard`); restricted to `scheduled_profile` or CEO-approved `whitelist` routes.
+   - **3-Route `SendPolicyEngine` (`crates/emailbridge-core/src/sync/send_policy.rs`):** Enforces `scheduled_profile`, strict anti-spoof RFC 5322 `whitelist` (`30/h` default per rule), and `chat_confirm_standard`. Unmatched external sends always fail closed with `403 policy_requires_ceo_web`; AI remains blocked (`403 Forbidden`) from deleting messages, mutating system labels, modifying drafts via `PATCH`, toggling the kill-switch, or completing OAuth flows.
    - **CEO Session (`eb_session` HttpOnly/Secure/SameSite=Strict cookie):** Requires both a valid `Tailscale-User-Login` identity matching the allowlist and an `Argon2id` passphrase login (`LoginFailureLimiter`: `5` failures lock for `900s`). Every state-changing CEO request validates `X-CSRF-Token` computed via `HMAC-SHA256(csrf_hmac_key, session_id_hash || ":" || csrf_nonce)` and same-origin headers.
 
 2. **Vault Key & Encrypted Backup Handling**
