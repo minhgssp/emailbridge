@@ -22,7 +22,8 @@ const LOGIN_LOCKOUT_SECS: i64 = 900;
 #[derive(Debug, Clone)]
 pub enum AuthContext {
     Anon,
-    AiAgent,
+    AiInteractive,
+    AiBackground,
     Ceo {
         session_hash: String,
         csrf_nonce: String,
@@ -33,10 +34,18 @@ pub enum AuthContext {
 }
 
 impl AuthContext {
+    pub fn is_ai(&self) -> bool {
+        matches!(self, AuthContext::AiInteractive | AuthContext::AiBackground)
+    }
+
+    pub fn is_interactive_ai(&self) -> bool {
+        matches!(self, AuthContext::AiInteractive)
+    }
+
     pub fn role_label(&self) -> &'static str {
         match self {
             AuthContext::Anon => "anon",
-            AuthContext::AiAgent => "ai_agent",
+            AuthContext::AiInteractive | AuthContext::AiBackground => "ai_agent",
             AuthContext::Ceo { .. } => "ceo",
         }
     }
@@ -219,11 +228,22 @@ fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<String>, AppError>
 }
 
 fn is_state_changing_method(method: &Method) -> bool {
-    matches!(*method, Method::POST | Method::PATCH | Method::DELETE)
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+fn constant_time_hash_eq(candidate_hex: &str, expected_hex: &str) -> bool {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    !expected.is_empty()
+        && candidate_hex.len() == expected.len()
+        && bool::from(candidate_hex.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 /// Axum authentication + CSRF middleware enforcing strict role separation:
-/// - `Bearer <AI_AGENT_TOKEN>` -> `AuthContext::AiAgent` (independent of Tailscale headers)
+/// - `Bearer <AI_INTERACTIVE_TOKEN>` -> `AuthContext::AiInteractive` (independent of Tailscale headers)
+/// - `Bearer <AI_BACKGROUND_TOKEN>` or legacy `<AI_AGENT_TOKEN>` -> `AuthContext::AiBackground` (fail-closed for chat_confirm_standard)
 /// - `eb_session` cookie + `Tailscale-User-Login` -> `AuthContext::Ceo` (+ `TouchSession` + CSRF)
 /// - Otherwise -> `AuthContext::Anon` (only permitted on `/health`, static assets, `POST /api/v1/auth/session`)
 pub async fn auth_and_csrf_middleware(
@@ -255,18 +275,22 @@ pub async fn auth_and_csrf_middleware(
             }
         };
         let candidate_hash = sha256_hex(&bearer);
-        let expected_hash = vault_snap.ai_agent_token_sha256.to_ascii_lowercase();
-        let valid = !expected_hash.is_empty()
-            && candidate_hash.len() == expected_hash.len()
-            && bool::from(candidate_hash.as_bytes().ct_eq(expected_hash.as_bytes()));
-        if !valid {
+        let is_interactive =
+            constant_time_hash_eq(&candidate_hash, &vault_snap.ai_interactive_token_sha256);
+        let is_background = constant_time_hash_eq(&candidate_hash, &vault_snap.ai_background_token_sha256)
+            || constant_time_hash_eq(&candidate_hash, &vault_snap.ai_agent_token_sha256);
+        if is_interactive {
+            state.bearer_limiter.reset(&bearer_key);
+            AuthContext::AiInteractive
+        } else if is_background {
+            state.bearer_limiter.reset(&bearer_key);
+            AuthContext::AiBackground
+        } else {
             state.bearer_limiter.record_failure(&bearer_key, now)?;
             return Err(HttpAppError(AppError::Unauthenticated(
-                "invalid AI_AGENT_TOKEN".to_string(),
+                "invalid AI token".to_string(),
             )));
         }
-        state.bearer_limiter.reset(&bearer_key);
-        AuthContext::AiAgent
     } else if let Some(raw_cookie) = extract_cookie_value(headers, SESSION_COOKIE_NAME) {
         let ts_user = extract_tailscale_user(headers).ok_or_else(|| {
             HttpAppError(AppError::Unauthenticated(

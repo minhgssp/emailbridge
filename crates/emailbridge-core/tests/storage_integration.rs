@@ -1,13 +1,17 @@
+use emailbridge_core::domain::mime_text::{
+    canonical_send_request_sha256_rich, compile_markdown_safe_html,
+};
 use emailbridge_core::domain::types::{
-    AiPriority, AppError, ApprovalError, DraftFinalContent, DraftStatus, FieldKey,
+    validate_no_bcc, AiPriority, AppError, ApprovalError, CeoReviewStatus, DraftAttachmentRef,
+    DraftBodyFormat, DraftFinalContent, DraftKind, DraftStatus, DraftUploadDto, FieldKey,
     IdempotencyAcquireReq, KillSwitchMode, NewDraftApproval, NewPendingOp, OAuthMode,
     ParsedTextMessage, PatchDraftReq, PendingOpKind, ProposedAction, SyncChanges, SyncStatus,
-    ThreadListQuery,
+    ThreadListQuery, TriageCategory,
 };
 use emailbridge_core::domain::vault::decrypt_stream_reader_writer;
 use emailbridge_core::storage::{
-    spawn_single_writer, BackupManager, DbWriteCommand, OAuthTokenBundle, StorageReader, VaultData,
-    VaultFileStore,
+    spawn_single_writer, BackupManager, DbWriteCommand, DraftUploadDiskStore, OAuthTokenBundle,
+    StorageReader, VaultData, VaultFileStore,
 };
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{BTreeMap, HashSet};
@@ -69,13 +73,14 @@ fn tdd_i01_single_writer_two_lanes_8_readers_vault_and_streaming_backup() {
     );
     let vault_data = VaultData {
         tailscale_allowlist: vec!["ceo@tailscale".to_string()],
-        allowed_origin: "https://mail-host:7840".to_string(),
+        allowed_origin: "https://acer:7840".to_string(),
         trusted_internal_emails: vec!["ops@company.com".to_string()],
         ai_agent_token_sha256: "deadbeef".to_string(),
         ceo_passphrase_argon2: "$argon2id$v=19$m=19456,t=2,p=1$salt$hash".to_string(),
         google_client_id: "client-id".to_string(),
         google_client_secret: "client-secret".to_string(),
         accounts: initial_accounts,
+        ..Default::default()
     };
 
     let vault_store = VaultFileStore::init_new(&vault_path, master_key, vault_data.clone()).unwrap();
@@ -203,6 +208,12 @@ fn tdd_i01_single_writer_two_lanes_8_readers_vault_and_streaming_backup() {
                     to_addrs: vec!["partner@ext.com".to_string()],
                     cc_addrs: vec![],
                     body_text: "Approved".to_string(),
+                    body_format: DraftBodyFormat::Plain,
+                    body_html: None,
+                    attachments: vec![],
+                    draft_kind: DraftKind::NewOrReply,
+                    source_message_pk: None,
+                    content_sha256: "sha-abc".to_string(),
                     has_external_recipient: true,
                     created_by: "ai_agent".to_string(),
                     now_epoch: 1_790_000_100,
@@ -252,6 +263,10 @@ fn tdd_i01_single_writer_two_lanes_8_readers_vault_and_streaming_backup() {
                     to_addrs: vec!["partner@ext.com".to_string()],
                     cc_addrs: vec![],
                     body_text: "Approved".to_string(),
+                    body_format: DraftBodyFormat::Plain,
+                    body_html: None,
+                    attachments: vec![],
+                    content_sha256: "sha-abc".to_string(),
                     has_external_recipient: true,
                 },
                 reply,
@@ -274,6 +289,12 @@ fn tdd_i01_single_writer_two_lanes_8_readers_vault_and_streaming_backup() {
                     to_addrs: vec!["partner@ext.com".to_string()],
                     cc_addrs: vec![],
                     body_text: "Approved".to_string(),
+                    body_format: DraftBodyFormat::Plain,
+                    body_html: None,
+                    attachments: vec![],
+                    draft_kind: DraftKind::NewOrReply,
+                    source_message_pk: None,
+                    content_sha256: "sha-abc".to_string(),
                     has_external_recipient: true,
                     created_by: "ai_agent".to_string(),
                     now_epoch: 1_790_000_120,
@@ -817,6 +838,11 @@ fn test_note_prefix_filter_and_total_size_bytes() {
                     ai_priority: prio,
                     proposed_action: act,
                     ai_triage_note: Some(note.to_string()),
+                    triage_category: None,
+                    ai_summary: None,
+                    ai_rationale: None,
+                    ai_confidence: None,
+                    action_due_at: None,
                     reply,
                 })
                 .await
@@ -955,7 +981,13 @@ fn test_note_prefix_filter_and_total_size_bytes() {
     {
         let conn = Connection::open(&v1_path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE accounts (
+            "CREATE TABLE system_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                expires_at INTEGER,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE accounts (
                 account_id TEXT PRIMARY KEY,
                 email TEXT NOT NULL UNIQUE,
                 oauth_mode TEXT NOT NULL,
@@ -1003,12 +1035,30 @@ fn test_note_prefix_filter_and_total_size_bytes() {
                 raw_size_bytes INTEGER NOT NULL DEFAULT 0,
                 deleted_remotely_at INTEGER
              );
+             CREATE TABLE draft_approvals (
+                approval_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                thread_pk INTEGER,
+                gmail_draft_id TEXT NOT NULL,
+                gmail_draft_message_id TEXT NOT NULL,
+                active_idempotency_key TEXT,
+                subject TEXT NOT NULL,
+                to_addrs_json TEXT NOT NULL,
+                cc_addrs_json TEXT NOT NULL DEFAULT '[]',
+                body_text TEXT NOT NULL,
+                has_external_recipient INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                gmail_sent_msg_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
              INSERT INTO accounts VALUES ('a1', 'a1@x.com', 'testing_7d', 1, NULL, 'active', NULL, NULL, NULL, 'a1', 1);
-             INSERT INTO threads (thread_pk, account_id, gmail_thread_id, last_message_at) VALUES (10, 'a1', 't10', 100);
+             INSERT INTO threads (thread_pk, account_id, gmail_thread_id, last_message_at, ai_triage_note, ai_triaged_at) VALUES (10, 'a1', 't10', 100, '[Tri thức | AI] Note', 105);
              INSERT INTO messages (thread_pk, account_id, gmail_msg_id, subject, from_addr, sent_at, latest_text, quoted_text, raw_size_bytes, deleted_remotely_at)
-             VALUES (10, 'a1', 'm1', 'Hi', 'f@x.com', 100, 'Body', '', 1234, NULL);
+             VALUES (10, 'a1', 'm1', 'Hi', 'Sender Name <f@Vendor.com>', 100, 'Body', '', 1234, NULL);
              INSERT INTO messages (thread_pk, account_id, gmail_msg_id, subject, from_addr, sent_at, latest_text, quoted_text, raw_size_bytes, deleted_remotely_at)
-             VALUES (10, 'a1', 'm2', 'Del', 'f@x.com', 101, 'Gone', '', 9999, 102);
+             VALUES (10, 'a1', 'm2', 'Del', 'f@Vendor.com', 101, 'Gone', '', 9999, 102);
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1016,7 +1066,7 @@ fn test_note_prefix_filter_and_total_size_bytes() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 5);
         let col_cnt: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('accounts')
@@ -1035,6 +1085,302 @@ fn test_note_prefix_filter_and_total_size_bytes() {
             .unwrap();
         assert_eq!(msg_txt_size, 6);
     }
+}
+
+#[test]
+fn tdd_v43a_01_v3_to_v4_migration_preserves_data_and_backfills() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("mig_v3_v4.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE system_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER, updated_at INTEGER NOT NULL);
+             CREATE TABLE accounts (
+                account_id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, oauth_mode TEXT NOT NULL,
+                token_issued_at INTEGER NOT NULL, history_id TEXT, sync_status TEXT NOT NULL,
+                backoff_until INTEGER, last_sync_at INTEGER, last_error_code TEXT,
+                vault_ref TEXT NOT NULL, created_at INTEGER NOT NULL,
+                remote_messages_total INTEGER, remote_threads_total INTEGER, remote_profile_updated_at INTEGER
+             );
+             CREATE TABLE labels (account_id TEXT NOT NULL, gmail_label_id TEXT NOT NULL, name TEXT NOT NULL, label_type TEXT NOT NULL, PRIMARY KEY (account_id, gmail_label_id));
+             CREATE TABLE threads (
+                thread_pk INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, gmail_thread_id TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', last_message_at INTEGER NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0, is_unread INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0, is_trashed INTEGER NOT NULL DEFAULT 0,
+                ai_priority TEXT, proposed_action TEXT NOT NULL DEFAULT 'none',
+                ai_triage_note TEXT, ai_triaged_at INTEGER, total_size_bytes INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                message_pk INTEGER PRIMARY KEY AUTOINCREMENT, thread_pk INTEGER NOT NULL, account_id TEXT NOT NULL,
+                gmail_msg_id TEXT NOT NULL, rfc_message_id TEXT, subject TEXT NOT NULL DEFAULT '',
+                subject_norm TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL, reply_to_addr TEXT,
+                to_addrs_json TEXT NOT NULL DEFAULT '[]', cc_addrs_json TEXT NOT NULL DEFAULT '[]',
+                sent_at INTEGER NOT NULL, latest_text TEXT NOT NULL DEFAULT '', latest_text_norm TEXT NOT NULL DEFAULT '',
+                quoted_text TEXT NOT NULL DEFAULT '', raw_size_bytes INTEGER NOT NULL DEFAULT 0,
+                deleted_remotely_at INTEGER, text_size_bytes INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE thread_labels (thread_pk INTEGER NOT NULL, account_id TEXT NOT NULL, gmail_label_id TEXT NOT NULL, PRIMARY KEY (thread_pk, gmail_label_id));
+             CREATE TABLE attachments (attachment_id INTEGER PRIMARY KEY AUTOINCREMENT, message_pk INTEGER NOT NULL, account_id TEXT NOT NULL, gmail_att_id TEXT NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, is_inline INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE pending_operations (op_id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, thread_pk INTEGER NOT NULL, field_key TEXT NOT NULL, op_kind TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL, next_retry_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE draft_approvals (
+                approval_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, thread_pk INTEGER,
+                gmail_draft_id TEXT NOT NULL, gmail_draft_message_id TEXT NOT NULL,
+                active_idempotency_key TEXT, subject TEXT NOT NULL, to_addrs_json TEXT NOT NULL,
+                cc_addrs_json TEXT NOT NULL DEFAULT '[]', body_text TEXT NOT NULL,
+                has_external_recipient INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+                created_by TEXT NOT NULL, gmail_sent_msg_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             INSERT INTO accounts VALUES ('acc-1', 'ceo@co.vn', 'workspace_internal', 1, 'h1', 'active', NULL, 100, NULL, 'acc-1', 1, 10, 5, 100);
+             INSERT INTO threads (thread_pk, account_id, gmail_thread_id, subject, last_message_at, message_count, ai_priority, ai_triage_note, ai_triaged_at, total_size_bytes)
+             VALUES (1, 'acc-1', 't-know', 'AI Report', 500, 1, 'P1', '[Tri thức | AI] Weekly', 510, 2048);
+             INSERT INTO threads (thread_pk, account_id, gmail_thread_id, subject, last_message_at, message_count, total_size_bytes)
+             VALUES (2, 'acc-1', 't-new', 'New Lead', 600, 1, 1024);
+             INSERT INTO messages (message_pk, thread_pk, account_id, gmail_msg_id, subject, from_addr, sent_at, latest_text, raw_size_bytes)
+             VALUES (11, 1, 'acc-1', 'm11', 'AI Report', '\"Dr. Alice\" <Alice@DeepMind.com>', 500, 'Read this', 2048);
+             INSERT INTO messages (message_pk, thread_pk, account_id, gmail_msg_id, subject, from_addr, sent_at, latest_text, raw_size_bytes)
+             VALUES (12, 2, 'acc-1', 'm12', 'New Lead', 'Sales <sales@Partner.VN>', 600, 'Quote', 1024);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        emailbridge_core::storage::run_migrations(&conn).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 5);
+    }
+
+    let reader = StorageReader::new(&db_path).unwrap();
+    let all = reader
+        .list_threads(&ThreadListQuery {
+            limit: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.total_approx, 2);
+
+    let t1 = all.items.iter().find(|t| t.thread_pk == 1).unwrap();
+    assert_eq!(t1.triage_category, Some(TriageCategory::Knowledge));
+    assert_eq!(t1.ai_triaged_msg_at, Some(500));
+    assert_eq!(t1.last_sender_email, "alice@deepmind.com");
+    assert_eq!(t1.last_sender_domain, "deepmind.com");
+    assert_eq!(t1.ceo_review_status, CeoReviewStatus::Unreviewed);
+
+    let t2 = all.items.iter().find(|t| t.thread_pk == 2).unwrap();
+    assert_eq!(t2.ai_triaged_msg_at, None);
+    assert_eq!(t2.last_sender_email, "sales@partner.vn");
+    assert_eq!(t2.last_sender_domain, "partner.vn");
+
+    let needs = reader
+        .list_threads(&ThreadListQuery {
+            needs_triage: Some(true),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(needs.total_approx, 1);
+    assert_eq!(needs.items[0].thread_pk, 2);
+
+    let stats = reader.vault_stats().unwrap();
+    assert_eq!(stats.totals.knowledge_labeled_threads, 1);
+}
+
+#[test]
+fn tdd_v43a_02_markdown_xss_and_bcc_rejection() {
+    let md = "| Item | Qty |\n| --- | --- |\n| Widget | 10 |\n\nVisit [Portal](https://example.com)";
+    let (plain, html) = compile_markdown_safe_html(md, DraftBodyFormat::Markdown).unwrap();
+    assert_eq!(plain, md);
+    let rendered = html.unwrap();
+    assert!(rendered.contains("<table>"));
+    assert!(rendered.contains("<td>Widget</td>"));
+    assert!(rendered.contains("rel=\"noopener noreferrer\""));
+
+    for bad in [
+        "<script>alert(1)</script>",
+        "Click [bad](javascript:alert(1))",
+        "<img src=x onerror=alert(1)>",
+        "<iframe src='https://evil.com'></iframe>",
+    ] {
+        let err = compile_markdown_safe_html(bad, DraftBodyFormat::Markdown).unwrap_err();
+        assert_eq!(err.http_status_code(), 422, "expected 422 for {bad}");
+        let err_h = compile_markdown_safe_html(bad, DraftBodyFormat::Html).unwrap_err();
+        assert_eq!(err_h.http_status_code(), 422, "expected 422 html for {bad}");
+    }
+
+    assert_eq!(
+        validate_no_bcc(&Some(serde_json::json!(["spy@evil.com"])), &None)
+            .unwrap_err()
+            .http_status_code(),
+        422
+    );
+    assert_eq!(
+        validate_no_bcc(&None, &Some(serde_json::json!(["spy@evil.com"])))
+            .unwrap_err()
+            .http_status_code(),
+        422
+    );
+    assert!(validate_no_bcc(&None, &Some(serde_json::Value::Null)).is_ok());
+
+    let h_plain = canonical_send_request_sha256_rich(
+        "acc-1",
+        Some(1),
+        "S",
+        &["a@x.com".into()],
+        &[],
+        "Hi",
+        DraftBodyFormat::Plain,
+        None,
+        &[],
+    );
+    let h_html = canonical_send_request_sha256_rich(
+        "acc-1",
+        Some(1),
+        "S",
+        &["a@x.com".into()],
+        &[],
+        "Hi",
+        DraftBodyFormat::Html,
+        Some("<p>Hi</p>"),
+        &["deadbeef".into()],
+    );
+    assert_ne!(h_plain, h_html);
+}
+
+#[test]
+fn tdd_v43a_03_draft_uploads_limits_and_24h_gc_preserves_pending_ceo() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("uploads_gc.db");
+    let uploads_dir = dir.path().join(".draft_uploads");
+    let disk_store = DraftUploadDiskStore::new(uploads_dir.clone()).unwrap();
+    let (writer, writer_join) = spawn_single_writer(&db_path).unwrap();
+    let reader = StorageReader::new(&db_path).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // Exceeding 10 MiB per draft upload must fail cleanly with 422 Validation.
+    let too_big = vec![b'A'; 10 * 1024 * 1024 + 1];
+    assert_eq!(
+        disk_store
+            .write_staging_file("up-big", "big.bin", "application/octet-stream", &too_big)
+            .unwrap_err()
+            .http_status_code(),
+        422
+    );
+
+    let active_art = disk_store
+        .write_staging_file("up-active", "quote.pdf", "application/pdf", b"PDF_ACTIVE")
+        .unwrap();
+    let orphan_old_art = disk_store
+        .write_staging_file("up-orphan-old", "old.txt", "text/plain", b"OLD_ORPHAN")
+        .unwrap();
+    let orphan_fresh_art = disk_store
+        .write_staging_file("up-orphan-fresh", "new.txt", "text/plain", b"NEW_ORPHAN")
+        .unwrap();
+
+    let now = 1_790_100_000i64;
+    rt.block_on(async {
+        writer
+            .call(|reply| DbWriteCommand::UpsertAccountAuth {
+                account_id: "acc-1".into(),
+                email: "ceo@co.vn".into(),
+                vault_ref: "acc-1".into(),
+                oauth_mode: OAuthMode::WorkspaceInternal,
+                token_issued_at: now,
+                sync_status: SyncStatus::Active,
+                reply,
+            })
+            .await
+            .unwrap();
+
+        for (uid, art, created_at) in [
+            ("up-active", &active_art, now - 200_000),
+            ("up-orphan-old", &orphan_old_art, now - 90_000),
+            ("up-orphan-fresh", &orphan_fresh_art, now - 600),
+        ] {
+            writer
+                .call(|reply| DbWriteCommand::RegisterDraftUpload {
+                    upload: DraftUploadDto {
+                        upload_id: uid.into(),
+                        account_id: "acc-1".into(),
+                        uploaded_by: "ai_agent".into(),
+                        filename: art.filename.clone(),
+                        mime_type: art.mime_type.clone(),
+                        size_bytes: art.size_bytes,
+                        sha256: art.sha256.clone(),
+                        storage_relpath: art.storage_relpath.clone(),
+                        linked_approval_id: None,
+                        created_at,
+                    },
+                    reply,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Link `up-active` to a pending_ceo draft (even though created_at is >24h old!).
+        let att_ref = DraftAttachmentRef {
+            upload_id: "up-active".into(),
+            filename: active_art.filename.clone(),
+            mime_type: active_art.mime_type.clone(),
+            size_bytes: active_art.size_bytes,
+            sha256: active_art.sha256.clone(),
+        };
+        let draft = writer
+            .call(|reply| DbWriteCommand::UpsertDraftApproval {
+                draft: NewDraftApproval {
+                    account_id: "acc-1".into(),
+                    thread_pk: None,
+                    gmail_draft_id: "gd-att".into(),
+                    gmail_draft_message_id: "gdm-att".into(),
+                    subject: "Quote".into(),
+                    to_addrs: vec!["client@partner.com".into()],
+                    cc_addrs: vec![],
+                    body_text: "Attached".into(),
+                    body_format: DraftBodyFormat::Plain,
+                    body_html: None,
+                    attachments: vec![att_ref],
+                    draft_kind: DraftKind::NewOrReply,
+                    source_message_pk: None,
+                    content_sha256: "sha-att".into(),
+                    has_external_recipient: true,
+                    created_by: "ai_agent".into(),
+                    now_epoch: now - 10,
+                },
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(draft.attachments.len(), 1);
+
+        // Run GC cutoff = now - 86400: must ONLY remove `up-orphan-old`, preserving `up-active` and `up-orphan-fresh`.
+        let purged_paths = writer
+            .call(|reply| DbWriteCommand::SweepOrphanDraftUploads {
+                older_than_epoch: now - 86_400,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(purged_paths, vec![orphan_old_art.storage_relpath.clone()]);
+        assert_eq!(disk_store.delete_staging_files(&purged_paths), 1);
+    });
+
+    assert!(disk_store.read_staging_file(&active_art.storage_relpath).is_ok());
+    assert!(disk_store.read_staging_file(&orphan_fresh_art.storage_relpath).is_ok());
+    assert!(disk_store.read_staging_file(&orphan_old_art.storage_relpath).is_err());
+    assert_eq!(
+        reader
+            .get_draft_uploads_by_ids(
+                "acc-1",
+                &[
+                    "up-active".into(),
+                    "up-orphan-old".into(),
+                    "up-orphan-fresh".into()
+                ]
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+
+    drop(writer);
+    writer_join.join().unwrap();
 }
 
 fn collect_all_pages(
@@ -1074,5 +1420,97 @@ fn assert_strict_desc_order(items: &[emailbridge_core::domain::types::ThreadSumm
             curr.last_message_at,
             curr.thread_pk
         );
+    }
+}
+
+#[test]
+fn tdd_v43b_01_v4_to_v5_migration_and_policy_schema() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("mig_v4_v5.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE system_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER, updated_at INTEGER NOT NULL);
+             CREATE TABLE accounts (
+                account_id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, oauth_mode TEXT NOT NULL,
+                token_issued_at INTEGER NOT NULL, history_id TEXT, sync_status TEXT NOT NULL,
+                backoff_until INTEGER, last_sync_at INTEGER, last_error_code TEXT,
+                vault_ref TEXT NOT NULL, created_at INTEGER NOT NULL,
+                remote_messages_total INTEGER, remote_threads_total INTEGER, remote_profile_updated_at INTEGER
+             );
+             CREATE TABLE draft_approvals (
+                approval_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, thread_pk INTEGER,
+                gmail_draft_id TEXT NOT NULL, gmail_draft_message_id TEXT NOT NULL,
+                active_idempotency_key TEXT, subject TEXT NOT NULL, to_addrs_json TEXT NOT NULL,
+                cc_addrs_json TEXT NOT NULL DEFAULT '[]', body_text TEXT NOT NULL,
+                body_format TEXT NOT NULL DEFAULT 'plain', body_html TEXT,
+                draft_attachments_json TEXT NOT NULL DEFAULT '[]', content_sha256 TEXT NOT NULL DEFAULT '',
+                has_external_recipient INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+                created_by TEXT NOT NULL, ceo_feedback_note TEXT, gmail_sent_msg_id TEXT,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             INSERT INTO accounts VALUES ('acc-1', 'ceo@co.vn', 'workspace_internal', 1, 'h1', 'active', NULL, 100, NULL, 'acc-1', 1, 10, 5, 100);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        emailbridge_core::storage::run_migrations(&conn).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 5);
+
+        let route_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('draft_approvals') WHERE name = 'send_policy_route'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(route_col, 1);
+
+        let chat_cfg: String = conn
+            .query_row(
+                "SELECT value FROM system_kv WHERE key = 'send_policy:chat_confirm_enabled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chat_cfg, "false");
+
+        conn.execute(
+            "INSERT INTO send_policy_rules (rule_id, account_id, rule_kind, pattern_or_slug, created_by_ceo, created_at, updated_at)
+             VALUES ('r1', 'acc-1', 'whitelist_domain', 'partner.vn', 'ceo@tailscale.net', 100, 100)",
+            [],
+        )
+        .unwrap();
+        let (max_h, max_d, enabled): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT max_per_hour, max_per_day, enabled FROM send_policy_rules WHERE rule_id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(max_h, 30);
+        assert_eq!(max_d, 50);
+        assert_eq!(enabled, 1);
+
+        conn.execute(
+            "INSERT INTO draft_approvals (approval_id, account_id, gmail_draft_id, gmail_draft_message_id, subject, to_addrs_json, body_text, status, created_by, created_at, updated_at)
+             VALUES ('d1', 'acc-1', 'gd1', 'gm1', 'Sub', '[\"a@partner.vn\"]', 'Hi', 'pending_ceo', 'ai_agent', 100, 100),
+                    ('d2', 'acc-1', 'gd2', 'gm2', 'Sub', '[\"a@partner.vn\"]', 'Hi', 'pending_ceo', 'ai_agent', 101, 101)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO send_policy_audit_log (approval_id, account_id, policy_route, rule_id, cycle_key, content_sha256, execution_context, recipients_json, status, created_at)
+             VALUES ('d1', 'acc-1', 'scheduled_profile', 'r1', '2026-W50', 'sha1', 'scheduled_runner', '[\"a@partner.vn\"]', 'uncertain', 100)",
+            [],
+        )
+        .unwrap();
+        let dup_res = conn.execute(
+            "INSERT INTO send_policy_audit_log (approval_id, account_id, policy_route, rule_id, cycle_key, content_sha256, execution_context, recipients_json, status, created_at)
+             VALUES ('d2', 'acc-1', 'scheduled_profile', 'r1', '2026-W50', 'sha2', 'scheduled_runner', '[\"a@partner.vn\"]', 'in_flight', 101)",
+            [],
+        );
+        assert!(dup_res.is_err(), "idx_policy_cycle_dedup must block duplicate (rule_id, cycle_key) on uncertain/sent/in_flight");
     }
 }

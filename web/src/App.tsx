@@ -8,11 +8,14 @@ import {
   clearCsrfToken,
   setOnUnauthorized,
 } from './api';
+import { AuditFeed } from './components/AuditFeed';
 import { BulkInboxTable } from './components/BulkInboxTable';
 import { ConnectGmailModal } from './components/ConnectGmailModal';
 import { DraftQueue } from './components/DraftQueue';
+import { SenderProfilesPanel } from './components/SenderProfilesPanel';
+import { Lang, loadSavedLang, saveLang, t } from './i18n';
 
-type ScreenTab = 'inbox' | 'drafts';
+type ScreenTab = 'inbox' | 'drafts' | 'audit' | 'senders';
 
 export function App() {
   const [session, setSession] = useState<AuthSessionRes | null>(null);
@@ -22,6 +25,8 @@ export function App() {
   const [loggingIn, setLoggingIn] = useState<boolean>(false);
 
   const [activeTab, setActiveTab] = useState<ScreenTab>('inbox');
+  const [lang, setLang] = useState<Lang>(() => loadSavedLang());
+  const tr = t(lang);
   const [accounts, setAccounts] = useState<AccountSummaryDto[]>([]);
   const [killSwitchMode, setKillSwitchMode] = useState<KillSwitchMode>('normal');
   const [pendingDraftCount, setPendingDraftCount] = useState<number>(0);
@@ -124,7 +129,7 @@ export function App() {
     return (
       <div class="login-wrap">
         <form class="login-card" onSubmit={handleLogin}>
-          <h1>EmailBridge v4.2.0</h1>
+          <h1>EmailBridge v4.3.0</h1>
           <p>Đăng nhập phiên CEO (Zero-Trust Tailscale + CSRF trong RAM).</p>
 
           {loginError && <div class="banner banner-error">{loginError}</div>}
@@ -160,21 +165,35 @@ export function App() {
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="brand">EmailBridge v4.2.0</span>
+          <span class="brand">{tr.brand}</span>
           <nav class="nav-tabs" aria-label="Chuyển màn hình">
             <button
               type="button"
               class={`nav-tab ${activeTab === 'inbox' ? 'active' : ''}`}
               onClick={() => setActiveTab('inbox')}
             >
-              1. Hòm Thư Hợp Nhất
+              {tr.tabReview}
             </button>
             <button
               type="button"
               class={`nav-tab ${activeTab === 'drafts' ? 'active' : ''}`}
               onClick={() => setActiveTab('drafts')}
             >
-              2. Hàng Đợi Nháp AI ({pendingDraftCount})
+              {tr.tabDrafts} ({pendingDraftCount})
+            </button>
+            <button
+              type="button"
+              class={`nav-tab ${activeTab === 'audit' ? 'active' : ''}`}
+              onClick={() => setActiveTab('audit')}
+            >
+              {tr.tabAudit}
+            </button>
+            <button
+              type="button"
+              class={`nav-tab ${activeTab === 'senders' ? 'active' : ''}`}
+              onClick={() => setActiveTab('senders')}
+            >
+              {tr.tabSenders}
             </button>
           </nav>
         </div>
@@ -182,16 +201,28 @@ export function App() {
         <div class="topbar-right">
           <button
             type="button"
+            class="btn btn-ghost btn-sm"
+            aria-label="Toggle language"
+            onClick={() => {
+              const next: Lang = lang === 'vi' ? 'en' : 'vi';
+              setLang(next);
+              saveLang(next);
+            }}
+          >
+            {lang === 'vi' ? 'VI' : 'EN'}
+          </button>
+          <button
+            type="button"
             class="btn btn-primary btn-sm"
             disabled={killSwitchMode !== 'normal'}
             onClick={() => setShowConnectModal(true)}
           >
-            + Kết nối Gmail
+            {tr.connectGmail}
           </button>
           <span class={`badge badge-ks-${killSwitchMode}`}>KILL_SWITCH: {killSwitchMode}</span>
           <span class="user-pill">{session.tailscale_user}</span>
           <button type="button" class="btn btn-ghost btn-sm" onClick={() => void handleLogout()}>
-            Đăng xuất
+            {tr.logout}
           </button>
         </div>
       </header>
@@ -206,18 +237,30 @@ export function App() {
           </div>
         )}
 
-        {activeTab === 'inbox' ? (
+        {activeTab === 'inbox' && (
           <BulkInboxTable
             accounts={accounts}
             killSwitchMode={killSwitchMode}
             onKillSwitchChange={handleKillSwitchChange}
             onAccountsRefresh={loadWorkspaceMeta}
+            lang={lang}
           />
-        ) : (
+        )}
+        {activeTab === 'drafts' && (
           <DraftQueue
             accounts={accounts}
             killSwitchMode={killSwitchMode}
             onPendingCountChange={setPendingDraftCount}
+            lang={lang}
+          />
+        )}
+        {activeTab === 'audit' && <AuditFeed accounts={accounts} lang={lang} />}
+        {activeTab === 'senders' && (
+          <SenderProfilesPanel
+            accounts={accounts}
+            writeBlocked={killSwitchMode !== 'normal'}
+            onOpenConnect={() => setShowConnectModal(true)}
+            lang={lang}
           />
         )}
       </main>

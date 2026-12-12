@@ -2,9 +2,6 @@
 name = "emailbridge-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-repository.workspace = true
-description.workspace = true
 
 [dependencies]
 serde = { workspace = true }
@@ -30,6 +27,8 @@ r2d2 = { workspace = true }
 r2d2_sqlite = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+pulldown-cmark = { workspace = true }
+ammonia = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

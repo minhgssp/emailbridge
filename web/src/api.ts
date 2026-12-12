@@ -265,7 +265,7 @@ export function setOnUnauthorized(handler: (() => void) | null): void {
   onUnauthorizedHandler = handler;
 }
 
-const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'DELETE']);
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 async function request<T>(
   path: string,
@@ -433,6 +433,11 @@ export const api = {
       q: query.q,
       since: query.since,
       note_prefix: query.note_prefix,
+      needs_triage: query.needs_triage ? 'true' : undefined,
+      triage_category: query.triage_category,
+      sender_domain: query.sender_domain,
+      ceo_review_status: query.ceo_review_status,
+      due_before: query.due_before,
       cursor: query.cursor,
       limit: query.limit,
     });
@@ -451,9 +456,96 @@ export const api = {
     });
   },
 
+  async ceoReviewThread(
+    threadPk: number,
+    status: CeoReviewStatus,
+    feedbackNote?: string,
+  ): Promise<{ updated: number; thread_pk: number; ceo_review_status: CeoReviewStatus }> {
+    const body: CeoReviewReq = {
+      status,
+      feedback_note: feedbackNote?.trim() ? feedbackNote.trim() : undefined,
+    };
+    return request(`/api/v1/threads/${threadPk}/ceo-review`, {
+      method: 'POST',
+      body,
+    });
+  },
+
+  async getCapabilities(): Promise<CapabilitiesRes> {
+    return request<CapabilitiesRes>('/api/v1/ops/capabilities');
+  },
+
+  async listLabels(accountId: string): Promise<LabelDto[]> {
+    return request<LabelDto[]>(`/api/v1/accounts/${encodeURIComponent(accountId)}/labels`);
+  },
+
+  async createLabel(accountId: string, name: string): Promise<LabelDto> {
+    return request<LabelDto>(`/api/v1/accounts/${encodeURIComponent(accountId)}/labels`, {
+      method: 'POST',
+      body: { name },
+    });
+  },
+
+  async renameLabel(accountId: string, labelId: string, name: string): Promise<LabelDto> {
+    return request<LabelDto>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/labels/${encodeURIComponent(labelId)}`,
+      {
+        method: 'PATCH',
+        body: { name },
+      },
+    );
+  },
+
+  async getAuditLog(params?: {
+    actor_role?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<AgentActionLogDto[]> {
+    const qs = buildQuery({
+      actor_role: params?.actor_role,
+      status: params?.status,
+      limit: params?.limit,
+    });
+    return request<AgentActionLogDto[]>(`/api/v1/ops/audit-log${qs}`);
+  },
+
+  async getFeedback(limit = 50): Promise<FeedbackItemDto[]> {
+    const qs = buildQuery({ limit });
+    return request<FeedbackItemDto[]>(`/api/v1/ops/feedback${qs}`);
+  },
+
+  async listTopSenders(params?: {
+    account_id?: string;
+    domain?: string;
+    limit?: number;
+  }): Promise<TopSenderStatDto[]> {
+    const qs = buildQuery({
+      account_id: params?.account_id,
+      domain: params?.domain,
+      limit: params?.limit,
+    });
+    return request<TopSenderStatDto[]>(`/api/v1/ops/senders/top${qs}`);
+  },
+
+  async listSenderProfiles(accountId?: string): Promise<SenderProfileDto[]> {
+    const qs = buildQuery({ account_id: accountId });
+    return request<SenderProfileDto[]>(`/api/v1/senders/profiles${qs}`);
+  },
+
+  async upsertSenderProfile(req: UpsertSenderProfileReq): Promise<SenderProfileDto> {
+    return request<SenderProfileDto>('/api/v1/senders/profiles', {
+      method: 'PUT',
+      body: req,
+    });
+  },
+
   async listDrafts(status?: DraftStatus): Promise<DraftApprovalDto[]> {
     const qs = buildQuery({ status });
     return request<DraftApprovalDto[]>(`/api/v1/drafts${qs}`);
+  },
+
+  async getDraft(approvalId: string): Promise<DraftApprovalDto> {
+    return request<DraftApprovalDto>(`/api/v1/drafts/${encodeURIComponent(approvalId)}`);
   },
 
   async patchDraft(approvalId: string, patch: PatchDraftReq): Promise<DraftApprovalDto> {
@@ -464,10 +556,24 @@ export const api = {
     });
   },
 
+  async dismissDraft(approvalId: string, ceoFeedbackNote?: string): Promise<{ dismissed: number }> {
+    const encoded = encodeURIComponent(approvalId);
+    return request<{ dismissed: number }>(`/api/v1/drafts/${encoded}/dismiss`, {
+      method: 'POST',
+      body: ceoFeedbackNote?.trim()
+        ? { ceo_feedback_note: ceoFeedbackNote.trim() }
+        : {},
+    });
+  },
+
   async batchDismissDrafts(
     approvalIds: string[],
+    ceoFeedbackNote?: string,
   ): Promise<number | { dismissed?: number }> {
-    const body: BatchDismissReq = { approval_ids: approvalIds };
+    const body: BatchDismissReq = {
+      approval_ids: approvalIds,
+      ceo_feedback_note: ceoFeedbackNote?.trim() ? ceoFeedbackNote.trim() : undefined,
+    };
     return request<number | { dismissed?: number }>('/api/v1/drafts/batch-dismiss', {
       method: 'POST',
       body,
@@ -484,4 +590,235 @@ export const api = {
       body: payload,
     });
   },
+
+  async listSendPolicies(accountId?: string): Promise<ActiveSendPoliciesRes> {
+    const qs = buildQuery({ account_id: accountId });
+    return request<ActiveSendPoliciesRes>(`/api/v1/ops/send-policies${qs}`, {
+      method: 'GET',
+    });
+  },
+
+  async createSendPolicy(payload: CreateSendPolicyRuleReq): Promise<SendPolicyRuleDto> {
+    return request<SendPolicyRuleDto>('/api/v1/ops/send-policies', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  async updateSendPolicy(
+    ruleId: string,
+    payload: UpdateSendPolicyRuleReq,
+  ): Promise<SendPolicyRuleDto> {
+    const encoded = encodeURIComponent(ruleId);
+    return request<SendPolicyRuleDto>(`/api/v1/ops/send-policies/${encoded}`, {
+      method: 'PATCH',
+      body: payload,
+    });
+  },
+
+  async deleteSendPolicy(ruleId: string): Promise<{ deleted: boolean; rule_id: string }> {
+    const encoded = encodeURIComponent(ruleId);
+    return request<{ deleted: boolean; rule_id: string }>(`/api/v1/ops/send-policies/${encoded}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async setChatConfirmEnabled(enabled: boolean): Promise<{ enabled: boolean }> {
+    return request<{ enabled: boolean }>('/api/v1/ops/send-policies/chat-confirm', {
+      method: 'PUT',
+      body: { enabled },
+    });
+  },
 };
+
+export type TriageCategory = 'knowledge' | 'newsletter' | 'action' | 'trash' | 'archive' | 'other';
+export type CeoReviewStatus = 'unreviewed' | 'approved' | 'rejected';
+export type DraftBodyFormat = 'plain' | 'markdown';
+export type DraftKind = 'new_or_reply' | 'reply_all' | 'forward';
+export type SenderClassification =
+  | 'vip'
+  | 'colleague'
+  | 'vendor'
+  | 'newsletter'
+  | 'promo_spam'
+  | 'automated';
+
+export interface DraftAttachmentRef {
+  upload_id?: string | null;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface CapabilitiesRes {
+  api_version: string;
+  schema_version: number;
+  phase: string;
+  commands: string[];
+  limits: Record<string, unknown>;
+}
+
+export interface LabelDto {
+  gmail_label_id: string;
+  name: string;
+  label_type: 'system' | 'user';
+}
+
+export interface SenderProfileDto {
+  profile_id: string;
+  account_id: string;
+  match_kind: 'email' | 'domain';
+  match_value: string;
+  classification: SenderClassification;
+  default_priority?: AiPriority | null;
+  default_proposed_action?: ProposedAction | null;
+  notes: string;
+  updated_by: string;
+  updated_at: number;
+}
+
+export interface UpsertSenderProfileReq {
+  account_id: string;
+  match_kind: 'email' | 'domain';
+  match_value: string;
+  classification: SenderClassification;
+  default_priority?: AiPriority | null;
+  default_proposed_action?: ProposedAction | null;
+  notes: string;
+}
+
+export interface TopSenderStatDto {
+  account_id: string;
+  sender_email: string;
+  sender_domain: string;
+  message_count: number;
+  thread_count: number;
+  total_raw_bytes: number;
+  last_sent_at: number;
+}
+
+export interface AgentActionLogDto {
+  action_id: number;
+  actor_role: string;
+  command: string;
+  account_id?: string | null;
+  target_type: string;
+  target_id: string;
+  summary: string;
+  rationale: string;
+  diff_json: unknown;
+  status: string;
+  created_at: number;
+}
+
+export interface FeedbackItemDto {
+  item_kind: string;
+  id: string;
+  account_id: string;
+  title: string;
+  ceo_review_status: string;
+  ceo_feedback_note?: string | null;
+  updated_at: number;
+}
+
+export interface CeoReviewReq {
+  status: CeoReviewStatus;
+  feedback_note?: string;
+}
+
+export interface ThreadSummaryDto {
+  triage_category?: TriageCategory | null;
+  ai_summary?: string | null;
+  ai_rationale?: string | null;
+  ai_confidence?: number | null;
+  action_due_at?: number | null;
+  ai_triaged_msg_at?: number | null;
+  last_sender_email?: string | null;
+  last_sender_domain?: string | null;
+  ceo_review_status?: CeoReviewStatus;
+  ceo_feedback_note?: string | null;
+}
+
+export interface ThreadListQuery {
+  needs_triage?: boolean;
+  triage_category?: TriageCategory;
+  sender_domain?: string;
+  ceo_review_status?: CeoReviewStatus;
+  due_before?: number;
+}
+
+export type SendPolicyRoute =
+  | 'ceo_web'
+  | 'scheduled_profile'
+  | 'whitelist'
+  | 'chat_confirm_standard';
+
+export type SendPolicyRuleKind =
+  | 'scheduled_profile'
+  | 'whitelist_email'
+  | 'whitelist_domain';
+
+export interface PolicyEligibilityDto {
+  whitelist_eligible: boolean;
+  matching_rule_ids: string[];
+  unmatched_recipients: string[];
+  chat_confirm_eligible: boolean;
+  chat_confirm_blocked_reason?: string | null;
+  account_hourly_remaining: number;
+  chat_confirm_hourly_remaining: number;
+}
+
+export interface SendPolicyRuleDto {
+  rule_id: string;
+  account_id: string;
+  rule_kind: SendPolicyRuleKind;
+  pattern_or_slug: string;
+  locked_to: string[];
+  max_per_hour: number;
+  max_per_day: number;
+  enabled: boolean;
+  created_by_ceo: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ActiveSendPoliciesRes {
+  chat_confirm_enabled: boolean;
+  account_max_per_hour: number;
+  chat_confirm_max_per_hour: number;
+  rules: SendPolicyRuleDto[];
+}
+
+export interface CreateSendPolicyRuleReq {
+  account_id: string;
+  rule_kind: SendPolicyRuleKind;
+  pattern_or_slug: string;
+  locked_to?: string[];
+  max_per_hour?: number;
+  max_per_day?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateSendPolicyRuleReq {
+  pattern_or_slug?: string;
+  locked_to?: string[];
+  max_per_hour?: number;
+  max_per_day?: number;
+  enabled?: boolean;
+}
+
+export interface DraftApprovalDto {
+  body_format?: DraftBodyFormat;
+  body_html?: string | null;
+  attachments?: DraftAttachmentRef[];
+  draft_kind?: DraftKind;
+  source_message_pk?: number | null;
+  ceo_feedback_note?: string | null;
+  send_policy_route?: SendPolicyRoute | null;
+  policy_eligibility?: PolicyEligibilityDto | null;
+}
+
+export interface BatchDismissReq {
+  ceo_feedback_note?: string | null;
+}

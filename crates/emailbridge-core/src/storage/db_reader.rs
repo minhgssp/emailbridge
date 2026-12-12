@@ -1,11 +1,15 @@
-use crate::domain::mime_text::{canonical_send_request_sha256, extract_email_addr};
+use crate::domain::mime_text::{canonical_send_request_sha256_rich, extract_email_addr};
 use crate::domain::normalize;
 use crate::domain::types::{
-    AccountSummaryDto, AiPriority, AppError, AttachmentMetaDto, DraftApprovalDto, DraftStatus,
-    FieldKey, HealthDetailRes, KillSwitchMode, LabelDto, LabelType, LocalStorageStatsDto,
-    MessageTextDto, OAuthMode, PagedThreadsRes, PendingOpKind, PendingOperation, ProposedAction,
-    ReconcileCheckpoint, ReplyTargetDto, StorageError, StuckApprovalRecord, SyncStatus,
-    ThreadDetailRes, ThreadListQuery, ThreadSummaryDto, VaultStatsRes, VaultTotalsDto,
+    AccountSummaryDto, AgentActionLogDto, AiPriority, AppError, AttachmentMetaDto, CeoReviewStatus,
+    DraftApprovalDto, DraftAttachmentRef, DraftBodyFormat, DraftKind, DraftStatus,
+    DraftUploadDto, FeedbackItemDto, FieldKey, HealthDetailRes, KillSwitchMode, LabelDto,
+    LabelType, LocalStorageStatsDto, MessageTextDto, OAuthMode, PagedThreadsRes, PendingOpKind,
+    PendingOperation, PolicyAuditStatus, PolicyExecutionContext, ProposedAction,
+    ReconcileCheckpoint, ReplyTargetDto, SendPolicyAuditDto, SendPolicyRoute, SendPolicyRuleDto,
+    SendPolicyRuleKind, SenderClassification, SenderProfileDto, StorageError, StuckApprovalRecord,
+    SyncStatus, ThreadDetailRes, ThreadListQuery, ThreadSummaryDto, TopSenderStatDto,
+    TriageCategory, VaultStatsRes, VaultTotalsDto,
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -16,6 +20,48 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub const READER_POOL_SIZE: u32 = 8;
+
+const THREAD_SUMMARY_COLS: &str = "
+    t.thread_pk, t.account_id, a.email, t.gmail_thread_id, t.subject, t.snippet,
+    t.last_message_at, t.message_count, t.is_unread, t.is_starred, t.is_trashed,
+    t.ai_priority, t.proposed_action, t.ai_triage_note,
+    t.triage_category, t.ai_summary, t.ai_rationale, t.ai_confidence, t.action_due_at,
+    t.ai_triaged_msg_at, t.last_sender_email, t.last_sender_domain, t.ceo_review_status,
+    t.ceo_feedback_note, t.total_size_bytes";
+
+const DRAFT_SELECT_COLS: &str = "
+    approval_id, account_id, thread_pk, gmail_draft_id, gmail_draft_message_id,
+    subject, to_addrs_json, cc_addrs_json, body_text,
+    body_format, body_html, draft_attachments_json, draft_kind, source_message_pk,
+    content_sha256, ceo_feedback_note,
+    has_external_recipient, status, created_by, gmail_sent_msg_id, updated_at,
+    send_policy_route";
+
+#[derive(Debug, Clone)]
+pub struct AttachmentDownloadMeta {
+    pub attachment_id: i64,
+    pub message_pk: i64,
+    pub account_id: String,
+    pub gmail_msg_id: String,
+    pub gmail_att_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageReplyMeta {
+    pub message_pk: i64,
+    pub thread_pk: i64,
+    pub account_id: String,
+    pub gmail_thread_id: String,
+    pub subject: String,
+    pub rfc_message_id: Option<String>,
+    pub from_addr: String,
+    pub reply_to_addr: Option<String>,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+}
 
 /// `(account_id, sync_status, backoff_until, remote_profile_updated_at)` tuple for stats refresh filtering.
 pub type RefreshAccountCandidate = (String, SyncStatus, Option<i64>, Option<i64>);
@@ -324,7 +370,9 @@ impl StorageReader {
 
         let know_cnt: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM threads WHERE ai_triage_note LIKE '[Tri thức%'",
+                "SELECT COUNT(*) FROM threads
+                 WHERE triage_category = 'knowledge'
+                    OR (triage_category IS NULL AND (ai_triage_note LIKE '[Tri thức%' OR ai_triage_note LIKE '[Knowledge%'))",
                 [],
                 |r| r.get(0),
             )
@@ -391,6 +439,45 @@ impl StorageReader {
             let escaped = escape_like_prefix(prefix);
             where_clauses.push("t.ai_triage_note LIKE ? ESCAPE '\\'".to_string());
             base_params.push(SqlValue::Text(format!("{escaped}%")));
+        }
+
+        if let Some(needs_triage) = query.needs_triage {
+            if needs_triage {
+                where_clauses.push(
+                    "(t.ai_triaged_msg_at IS NULL OR t.last_message_at > t.ai_triaged_msg_at)"
+                        .to_string(),
+                );
+            } else {
+                where_clauses.push(
+                    "(t.ai_triaged_msg_at IS NOT NULL AND t.last_message_at <= t.ai_triaged_msg_at)"
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(cat) = query.triage_category {
+            where_clauses.push("t.triage_category = ?".to_string());
+            base_params.push(SqlValue::Text(cat.as_str().to_string()));
+        }
+
+        if let Some(domain) = query
+            .sender_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            where_clauses.push("t.last_sender_domain = ?".to_string());
+            base_params.push(SqlValue::Text(domain.to_ascii_lowercase()));
+        }
+
+        if let Some(rev) = query.ceo_review_status {
+            where_clauses.push("t.ceo_review_status = ?".to_string());
+            base_params.push(SqlValue::Text(rev.as_str().to_string()));
+        }
+
+        if let Some(due_before) = query.due_before {
+            where_clauses.push("t.action_due_at IS NOT NULL AND t.action_due_at <= ?".to_string());
+            base_params.push(SqlValue::Integer(due_before));
         }
 
         if let Some(ref raw_q) = query.q {
@@ -497,10 +584,7 @@ impl StorageReader {
         page_params.push(SqlValue::Integer(fetch_limit));
 
         let select_sql = format!(
-            "SELECT t.thread_pk, t.account_id, a.email, t.gmail_thread_id, t.subject, t.snippet,
-                    t.last_message_at, t.message_count, t.is_unread, t.is_starred, t.is_trashed,
-                    t.ai_priority, t.proposed_action, t.ai_triage_note,
-                    t.total_size_bytes
+            "SELECT {THREAD_SUMMARY_COLS}
              FROM threads t
              JOIN accounts a ON a.account_id = t.account_id
              {page_where}
@@ -556,18 +640,14 @@ impl StorageReader {
 
     pub fn get_thread_detail(&self, thread_pk: i64) -> Result<ThreadDetailRes, AppError> {
         let conn = self.conn()?;
+        let sql = format!(
+            "SELECT {THREAD_SUMMARY_COLS}
+             FROM threads t
+             JOIN accounts a ON a.account_id = t.account_id
+             WHERE t.thread_pk = ?1"
+        );
         let thread_raw: Option<RawThreadRow> = conn
-            .query_row(
-                "SELECT t.thread_pk, t.account_id, a.email, t.gmail_thread_id, t.subject, t.snippet,
-                        t.last_message_at, t.message_count, t.is_unread, t.is_starred, t.is_trashed,
-                        t.ai_priority, t.proposed_action, t.ai_triage_note,
-                        t.total_size_bytes
-                 FROM threads t
-                 JOIN accounts a ON a.account_id = t.account_id
-                 WHERE t.thread_pk = ?1",
-                params![thread_pk],
-                map_thread_summary_row,
-            )
+            .query_row(&sql, params![thread_pk], map_thread_summary_row)
             .optional()
             .map_err(|e| map_err("query thread detail", e))?;
 
@@ -713,9 +793,7 @@ impl StorageReader {
         sql_params.push(SqlValue::Integer(limit as i64));
 
         let sql = format!(
-            "SELECT approval_id, account_id, thread_pk, gmail_draft_id, gmail_draft_message_id,
-                    subject, to_addrs_json, cc_addrs_json, body_text, has_external_recipient,
-                    status, created_by, gmail_sent_msg_id, updated_at
+            "SELECT {DRAFT_SELECT_COLS}
              FROM draft_approvals
              {where_sql}
              ORDER BY updated_at DESC, approval_id ASC
@@ -766,15 +844,11 @@ impl StorageReader {
 
     pub fn get_draft_approval(&self, approval_id: &str) -> Result<DraftApprovalDto, AppError> {
         let conn = self.conn()?;
+        let sql = format!(
+            "SELECT {DRAFT_SELECT_COLS} FROM draft_approvals WHERE approval_id = ?1"
+        );
         let row: Option<RawDraftRow> = conn
-            .query_row(
-                "SELECT approval_id, account_id, thread_pk, gmail_draft_id, gmail_draft_message_id,
-                        subject, to_addrs_json, cc_addrs_json, body_text, has_external_recipient,
-                        status, created_by, gmail_sent_msg_id, updated_at
-                 FROM draft_approvals WHERE approval_id = ?1",
-                params![approval_id],
-                map_draft_row,
-            )
+            .query_row(&sql, params![approval_id], map_draft_row)
             .optional()
             .map_err(|e| map_err("get_draft_approval", e))?;
         match row {
@@ -865,6 +939,7 @@ impl StorageReader {
             "SELECT da.approval_id, da.account_id, da.thread_pk, da.gmail_draft_id,
                     da.gmail_draft_message_id, COALESCE(da.active_idempotency_key, ''),
                     da.subject, da.to_addrs_json, da.cc_addrs_json, da.body_text,
+                    da.body_format, da.body_html, da.draft_attachments_json,
                     da.updated_at, si.request_sha256
              FROM draft_approvals da
              LEFT JOIN send_idempotency si ON si.idempotency_key = da.active_idempotency_key
@@ -874,6 +949,7 @@ impl StorageReader {
             "SELECT da.approval_id, da.account_id, da.thread_pk, da.gmail_draft_id,
                     da.gmail_draft_message_id, COALESCE(da.active_idempotency_key, ''),
                     da.subject, da.to_addrs_json, da.cc_addrs_json, da.body_text,
+                    da.body_format, da.body_html, da.draft_attachments_json,
                     da.updated_at, si.request_sha256
              FROM draft_approvals da
              LEFT JOIN send_idempotency si ON si.idempotency_key = da.active_idempotency_key
@@ -897,8 +973,11 @@ impl StorageReader {
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
-                r.get::<_, i64>(10)?,
+                r.get::<_, String>(10)?,
                 r.get::<_, Option<String>>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, i64>(13)?,
+                r.get::<_, Option<String>>(14)?,
             ))
         };
 
@@ -922,6 +1001,9 @@ impl StorageReader {
                 to_json,
                 cc_json,
                 body_text,
+                body_format_str,
+                body_html,
+                atts_json,
                 updated_at,
                 stored_sha,
             ) = row.map_err(|e| map_err("read stuck approval row", e))?;
@@ -931,13 +1013,22 @@ impl StorageReader {
                 _ => {
                     let to_addrs: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
                     let cc_addrs: Vec<String> = serde_json::from_str(&cc_json).unwrap_or_default();
-                    canonical_send_request_sha256(
+                    let body_format = body_format_str
+                        .parse::<DraftBodyFormat>()
+                        .unwrap_or(DraftBodyFormat::Plain);
+                    let atts: Vec<DraftAttachmentRef> =
+                        serde_json::from_str(&atts_json).unwrap_or_default();
+                    let att_shas: Vec<String> = atts.into_iter().map(|a| a.sha256).collect();
+                    canonical_send_request_sha256_rich(
                         &account_id,
                         thread_pk,
                         &subject,
                         &to_addrs,
                         &cc_addrs,
                         &body_text,
+                        body_format,
+                        body_html.as_deref(),
+                        &att_shas,
                     )
                 }
             };
@@ -1199,6 +1290,512 @@ impl StorageReader {
         }
         Ok(out)
     }
+
+    pub fn list_labels_for_account(&self, account_id: &str) -> Result<Vec<LabelDto>, AppError> {
+        let conn = self.conn()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT account_id FROM accounts WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_err("verify account for labels", e))?;
+        if exists.is_none() {
+            return Err(AppError::Storage(StorageError::NotFound(format!(
+                "account {account_id}"
+            ))));
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT gmail_label_id, name, label_type
+                 FROM labels
+                 WHERE account_id = ?1
+                 ORDER BY label_type ASC, name ASC, gmail_label_id ASC",
+            )
+            .map_err(|e| map_err("prepare list_labels_for_account", e))?;
+        let rows = stmt
+            .query_map(params![account_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| map_err("query list_labels_for_account", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, name, lt_str) = r.map_err(|e| map_err("read label row", e))?;
+            out.push(LabelDto {
+                gmail_label_id: id,
+                name,
+                label_type: lt_str.parse::<LabelType>()?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_top_senders(
+        &self,
+        account_id: Option<&str>,
+        domain_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TopSenderStatDto>, AppError> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 200);
+        let mut clauses: Vec<&'static str> = vec!["deleted_remotely_at IS NULL", "sender_email != ''"];
+        let mut sql_params: Vec<SqlValue> = Vec::new();
+
+        if let Some(acc) = account_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("account_id = ?");
+            sql_params.push(SqlValue::Text(acc.to_string()));
+        }
+        if let Some(dom) = domain_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            clauses.push("sender_domain = ?");
+            sql_params.push(SqlValue::Text(dom.to_ascii_lowercase()));
+        }
+        sql_params.push(SqlValue::Integer(limit as i64));
+
+        let sql = format!(
+            "SELECT account_id, sender_email, sender_domain,
+                    COUNT(*) AS msg_cnt,
+                    COUNT(DISTINCT thread_pk) AS thr_cnt,
+                    COALESCE(SUM(raw_size_bytes), 0) AS raw_bytes,
+                    COALESCE(MAX(sent_at), 0) AS last_sent
+             FROM messages
+             WHERE {}
+             GROUP BY account_id, sender_email, sender_domain
+             ORDER BY raw_bytes DESC, msg_cnt DESC
+             LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_err("prepare list_top_senders", e))?;
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok(TopSenderStatDto {
+                    account_id: r.get(0)?,
+                    sender_email: r.get(1)?,
+                    sender_domain: r.get(2)?,
+                    message_count: r.get(3)?,
+                    thread_count: r.get(4)?,
+                    total_raw_bytes: r.get(5)?,
+                    last_sent_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| map_err("query list_top_senders", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_err("read top sender row", e))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_sender_profiles(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<SenderProfileDto>, AppError> {
+        let conn = self.conn()?;
+        let mut sql_params: Vec<SqlValue> = Vec::new();
+        let where_sql = if let Some(acc) =
+            account_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all")
+        {
+            sql_params.push(SqlValue::Text(acc.to_string()));
+            "WHERE account_id = ?"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT profile_id, account_id, match_kind, match_value, classification,
+                    default_priority, default_proposed_action, notes, updated_by, updated_at
+             FROM sender_profiles
+             {where_sql}
+             ORDER BY updated_at DESC, match_value ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_err("prepare list_sender_profiles", e))?;
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            })
+            .map_err(|e| map_err("query list_sender_profiles", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                profile_id,
+                acc_id,
+                match_kind,
+                match_value,
+                class_str,
+                prio_opt,
+                pa_opt,
+                notes,
+                updated_by,
+                updated_at,
+            ) = row.map_err(|e| map_err("read sender_profile row", e))?;
+            out.push(SenderProfileDto {
+                profile_id,
+                account_id: acc_id,
+                match_kind,
+                match_value,
+                classification: class_str.parse::<SenderClassification>()?,
+                default_priority: prio_opt.as_deref().map(str::parse::<AiPriority>).transpose()?,
+                default_proposed_action: pa_opt
+                    .as_deref()
+                    .map(str::parse::<ProposedAction>)
+                    .transpose()?,
+                notes,
+                updated_by,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_agent_action_log(
+        &self,
+        actor_role: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentActionLogDto>, AppError> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 200);
+        let mut clauses: Vec<&'static str> = Vec::new();
+        let mut sql_params: Vec<SqlValue> = Vec::new();
+        if let Some(role) = actor_role.map(str::trim).filter(|s| !s.is_empty()) {
+            clauses.push("actor_role = ?");
+            sql_params.push(SqlValue::Text(role.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            clauses.push("status = ?");
+            sql_params.push(SqlValue::Text(st.to_string()));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        sql_params.push(SqlValue::Integer(limit as i64));
+
+        let sql = format!(
+            "SELECT action_id, actor_role, command, account_id, target_type, target_id,
+                    summary, rationale, diff_json, status, created_at
+             FROM agent_action_log
+             {where_sql}
+             ORDER BY action_id DESC
+             LIMIT ?"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_err("prepare list_agent_action_log", e))?;
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            })
+            .map_err(|e| map_err("query list_agent_action_log", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                action_id,
+                actor_role,
+                command,
+                account_id,
+                target_type,
+                target_id,
+                summary,
+                rationale,
+                diff_str,
+                status,
+                created_at,
+            ) = row.map_err(|e| map_err("read agent_action_log row", e))?;
+            let diff_json = serde_json::from_str(&diff_str).unwrap_or_else(|_| serde_json::json!({}));
+            out.push(AgentActionLogDto {
+                action_id,
+                actor_role,
+                command,
+                account_id,
+                target_type,
+                target_id,
+                summary,
+                rationale,
+                diff_json,
+                status,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_ceo_feedback(&self, limit: usize) -> Result<Vec<FeedbackItemDto>, AppError> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 200);
+        let mut stmt = conn
+            .prepare(
+                "SELECT 'thread' AS item_kind, CAST(thread_pk AS TEXT) AS id, account_id,
+                        subject AS title, ceo_review_status, ceo_feedback_note,
+                        COALESCE(ai_triaged_at, last_message_at) AS updated_at
+                 FROM threads
+                 WHERE ceo_review_status != 'unreviewed' OR ceo_feedback_note IS NOT NULL
+                 UNION ALL
+                 SELECT 'draft' AS item_kind, approval_id AS id, account_id,
+                        subject AS title, status AS ceo_review_status, ceo_feedback_note,
+                        updated_at
+                 FROM draft_approvals
+                 WHERE ceo_feedback_note IS NOT NULL
+                 ORDER BY updated_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| map_err("prepare list_ceo_feedback", e))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(FeedbackItemDto {
+                    item_kind: r.get(0)?,
+                    id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    title: r.get(3)?,
+                    ceo_review_status: r.get(4)?,
+                    ceo_feedback_note: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| map_err("query list_ceo_feedback", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_err("read ceo feedback row", e))?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_thread_pk_by_gmail_id(
+        &self,
+        gmail_thread_id: &str,
+        account_id: Option<&str>,
+        account_email_hint: Option<&str>,
+    ) -> Result<Option<i64>, AppError> {
+        let conn = self.conn()?;
+        if let Some(acc) = account_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            return conn
+                .query_row(
+                    "SELECT thread_pk FROM threads WHERE account_id = ?1 AND gmail_thread_id = ?2",
+                    params![acc, gmail_thread_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_err("resolve_thread_pk by account", e));
+        }
+        if let Some(email_hint) = account_email_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT t.thread_pk
+                     FROM threads t
+                     JOIN accounts a ON a.account_id = t.account_id
+                     WHERE LOWER(a.email) = LOWER(?1) AND t.gmail_thread_id = ?2
+                     LIMIT 1",
+                    params![email_hint, gmail_thread_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_err("resolve_thread_pk by email", e))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        conn.query_row(
+            "SELECT thread_pk FROM threads WHERE gmail_thread_id = ?1 ORDER BY last_message_at DESC LIMIT 1",
+            params![gmail_thread_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| map_err("resolve_thread_pk global", e))
+    }
+
+    pub fn get_attachment_download_meta(
+        &self,
+        attachment_id: i64,
+    ) -> Result<AttachmentDownloadMeta, AppError> {
+        let conn = self.conn()?;
+        let row: Option<AttachmentDownloadMeta> = conn
+            .query_row(
+                "SELECT a.attachment_id, a.message_pk, a.account_id, m.gmail_msg_id,
+                        a.gmail_att_id, a.filename, a.mime_type, a.size_bytes
+                 FROM attachments a
+                 JOIN messages m ON m.message_pk = a.message_pk
+                 WHERE a.attachment_id = ?1 AND m.deleted_remotely_at IS NULL",
+                params![attachment_id],
+                |r| {
+                    Ok(AttachmentDownloadMeta {
+                        attachment_id: r.get(0)?,
+                        message_pk: r.get(1)?,
+                        account_id: r.get(2)?,
+                        gmail_msg_id: r.get(3)?,
+                        gmail_att_id: r.get(4)?,
+                        filename: r.get(5)?,
+                        mime_type: r.get(6)?,
+                        size_bytes: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_err("get_attachment_download_meta", e))?;
+        row.ok_or_else(|| {
+            AppError::Storage(StorageError::NotFound(format!(
+                "attachment {attachment_id}"
+            )))
+        })
+    }
+
+    pub fn get_draft_uploads_by_ids(
+        &self,
+        account_id: &str,
+        upload_ids: &[String],
+    ) -> Result<Vec<DraftUploadDto>, AppError> {
+        if upload_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let placeholders = vec!["?"; upload_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT upload_id, account_id, uploaded_by, filename, mime_type,
+                    size_bytes, sha256, storage_relpath, linked_approval_id, created_at
+             FROM draft_uploads
+             WHERE account_id = ?1 AND upload_id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_err("prepare get_draft_uploads_by_ids", e))?;
+        let mut sql_params: Vec<SqlValue> = Vec::with_capacity(upload_ids.len() + 1);
+        sql_params.push(SqlValue::Text(account_id.to_string()));
+        for id in upload_ids {
+            sql_params.push(SqlValue::Text(id.clone()));
+        }
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok(DraftUploadDto {
+                    upload_id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    uploaded_by: r.get(2)?,
+                    filename: r.get(3)?,
+                    mime_type: r.get(4)?,
+                    size_bytes: r.get(5)?,
+                    sha256: r.get(6)?,
+                    storage_relpath: r.get(7)?,
+                    linked_approval_id: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| map_err("query get_draft_uploads_by_ids", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_err("read draft_upload row", e))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_message_reply_meta(&self, message_pk: i64) -> Result<MessageReplyMeta, AppError> {
+        let conn = self.conn()?;
+        let row: Option<MessageReplyMeta> = conn
+            .query_row(
+                "SELECT m.message_pk, m.thread_pk, m.account_id, t.gmail_thread_id,
+                        m.subject, m.rfc_message_id, m.from_addr, m.reply_to_addr,
+                        m.to_addrs_json, m.cc_addrs_json
+                 FROM messages m
+                 JOIN threads t ON t.thread_pk = m.thread_pk
+                 WHERE m.message_pk = ?1 AND m.deleted_remotely_at IS NULL",
+                params![message_pk],
+                |r| {
+                    let to_json: String = r.get(8)?;
+                    let cc_json: String = r.get(9)?;
+                    Ok(MessageReplyMeta {
+                        message_pk: r.get(0)?,
+                        thread_pk: r.get(1)?,
+                        account_id: r.get(2)?,
+                        gmail_thread_id: r.get(3)?,
+                        subject: r.get(4)?,
+                        rfc_message_id: r.get(5)?,
+                        from_addr: r.get(6)?,
+                        reply_to_addr: r.get(7)?,
+                        to_addrs: serde_json::from_str(&to_json).unwrap_or_default(),
+                        cc_addrs: serde_json::from_str(&cc_json).unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_err("get_message_reply_meta", e))?;
+        row.ok_or_else(|| AppError::Storage(StorageError::NotFound(format!("message {message_pk}"))))
+    }
+
+    pub fn get_message_attachments_by_ids(
+        &self,
+        message_pk: i64,
+        attachment_ids: &[i64],
+    ) -> Result<Vec<AttachmentDownloadMeta>, AppError> {
+        if attachment_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let placeholders = vec!["?"; attachment_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT a.attachment_id, a.message_pk, a.account_id, m.gmail_msg_id,
+                    a.gmail_att_id, a.filename, a.mime_type, a.size_bytes
+             FROM attachments a
+             JOIN messages m ON m.message_pk = a.message_pk
+             WHERE a.message_pk = ?1 AND m.deleted_remotely_at IS NULL
+               AND a.attachment_id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_err("prepare get_message_attachments_by_ids", e))?;
+        let mut sql_params: Vec<SqlValue> = Vec::with_capacity(attachment_ids.len() + 1);
+        sql_params.push(SqlValue::Integer(message_pk));
+        for id in attachment_ids {
+            sql_params.push(SqlValue::Integer(*id));
+        }
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok(AttachmentDownloadMeta {
+                    attachment_id: r.get(0)?,
+                    message_pk: r.get(1)?,
+                    account_id: r.get(2)?,
+                    gmail_msg_id: r.get(3)?,
+                    gmail_att_id: r.get(4)?,
+                    filename: r.get(5)?,
+                    mime_type: r.get(6)?,
+                    size_bytes: r.get(7)?,
+                })
+            })
+            .map_err(|e| map_err("query get_message_attachments_by_ids", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_err("read forward attachment meta", e))?);
+        }
+        Ok(out)
+    }
 }
 
 fn map_err(ctx: &str, e: rusqlite::Error) -> AppError {
@@ -1375,6 +1972,16 @@ struct RawThreadRow {
     ai_priority: Option<String>,
     proposed_action: String,
     ai_triage_note: Option<String>,
+    triage_category: Option<String>,
+    ai_summary: Option<String>,
+    ai_rationale: Option<String>,
+    ai_confidence: Option<i64>,
+    action_due_at: Option<i64>,
+    ai_triaged_msg_at: Option<i64>,
+    last_sender_email: String,
+    last_sender_domain: String,
+    ceo_review_status: String,
+    ceo_feedback_note: Option<String>,
     total_size_bytes: i64,
 }
 
@@ -1387,6 +1994,12 @@ impl RawThreadRow {
             .map(str::parse::<AiPriority>)
             .transpose()?;
         let proposed_action = self.proposed_action.parse::<ProposedAction>()?;
+        let triage_category = self
+            .triage_category
+            .as_deref()
+            .map(str::parse::<TriageCategory>)
+            .transpose()?;
+        let ceo_review_status = self.ceo_review_status.parse::<CeoReviewStatus>()?;
         Ok(ThreadSummaryDto {
             thread_pk: self.thread_pk,
             account_id: self.account_id,
@@ -1403,6 +2016,16 @@ impl RawThreadRow {
             ai_priority,
             proposed_action,
             ai_triage_note: self.ai_triage_note,
+            triage_category,
+            ai_summary: self.ai_summary,
+            ai_rationale: self.ai_rationale,
+            ai_confidence: self.ai_confidence,
+            action_due_at: self.action_due_at,
+            ai_triaged_msg_at: self.ai_triaged_msg_at,
+            last_sender_email: self.last_sender_email,
+            last_sender_domain: self.last_sender_domain,
+            ceo_review_status,
+            ceo_feedback_note: self.ceo_feedback_note,
             total_size_bytes: self.total_size_bytes.max(0),
             labels: Vec::new(),
         })
@@ -1425,7 +2048,17 @@ fn map_thread_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawThreadRo
         ai_priority: r.get(11)?,
         proposed_action: r.get(12)?,
         ai_triage_note: r.get(13)?,
-        total_size_bytes: r.get(14)?,
+        triage_category: r.get(14)?,
+        ai_summary: r.get(15)?,
+        ai_rationale: r.get(16)?,
+        ai_confidence: r.get(17)?,
+        action_due_at: r.get(18)?,
+        ai_triaged_msg_at: r.get(19)?,
+        last_sender_email: r.get(20)?,
+        last_sender_domain: r.get(21)?,
+        ceo_review_status: r.get(22)?,
+        ceo_feedback_note: r.get(23)?,
+        total_size_bytes: r.get(24)?,
     })
 }
 
@@ -1453,11 +2086,19 @@ struct RawDraftRow {
     to_addrs_json: String,
     cc_addrs_json: String,
     body_text: String,
+    body_format: String,
+    body_html: Option<String>,
+    draft_attachments_json: String,
+    draft_kind: String,
+    source_message_pk: Option<i64>,
+    content_sha256: String,
+    ceo_feedback_note: Option<String>,
     has_external_recipient: bool,
     status: String,
     created_by: String,
     gmail_sent_msg_id: Option<String>,
     updated_at: i64,
+    send_policy_route: Option<String>,
 }
 
 impl RawDraftRow {
@@ -1466,7 +2107,20 @@ impl RawDraftRow {
             .map_err(|e| AppError::Storage(StorageError::Sqlite(format!("parse to_addrs: {e}"))))?;
         let cc_addrs: Vec<String> = serde_json::from_str(&self.cc_addrs_json)
             .map_err(|e| AppError::Storage(StorageError::Sqlite(format!("parse cc_addrs: {e}"))))?;
+        let attachments: Vec<DraftAttachmentRef> =
+            serde_json::from_str(&self.draft_attachments_json).map_err(|e| {
+                AppError::Storage(StorageError::Sqlite(format!(
+                    "parse draft_attachments_json: {e}"
+                )))
+            })?;
         let status = self.status.parse::<DraftStatus>()?;
+        let body_format = self.body_format.parse::<DraftBodyFormat>()?;
+        let draft_kind = self.draft_kind.parse::<DraftKind>()?;
+        let send_policy_route = self
+            .send_policy_route
+            .as_deref()
+            .map(str::parse::<SendPolicyRoute>)
+            .transpose()?;
         Ok(DraftApprovalDto {
             approval_id: self.approval_id,
             account_id: self.account_id,
@@ -1477,11 +2131,20 @@ impl RawDraftRow {
             to_addrs,
             cc_addrs,
             body_text: self.body_text,
+            body_format,
+            body_html: self.body_html,
+            attachments,
+            draft_kind,
+            source_message_pk: self.source_message_pk,
+            content_sha256: self.content_sha256,
+            ceo_feedback_note: self.ceo_feedback_note,
             has_external_recipient: self.has_external_recipient,
             status,
             created_by: self.created_by,
             gmail_sent_msg_id: self.gmail_sent_msg_id,
             updated_at: self.updated_at,
+            send_policy_route,
+            policy_eligibility: None,
         })
     }
 }
@@ -1497,11 +2160,19 @@ fn map_draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawDraftRow> {
         to_addrs_json: r.get(6)?,
         cc_addrs_json: r.get(7)?,
         body_text: r.get(8)?,
-        has_external_recipient: r.get::<_, i64>(9)? != 0,
-        status: r.get(10)?,
-        created_by: r.get(11)?,
-        gmail_sent_msg_id: r.get(12)?,
-        updated_at: r.get(13)?,
+        body_format: r.get(9)?,
+        body_html: r.get(10)?,
+        draft_attachments_json: r.get(11)?,
+        draft_kind: r.get(12)?,
+        source_message_pk: r.get(13)?,
+        content_sha256: r.get(14)?,
+        ceo_feedback_note: r.get(15)?,
+        has_external_recipient: r.get::<_, i64>(16)? != 0,
+        status: r.get(17)?,
+        created_by: r.get(18)?,
+        gmail_sent_msg_id: r.get(19)?,
+        updated_at: r.get(20)?,
+        send_policy_route: r.get(21)?,
     })
 }
 
@@ -1576,4 +2247,210 @@ fn is_builtin_system_label(id: &str) -> bool {
             | "CATEGORY_UPDATES"
             | "CATEGORY_FORUMS"
     )
+}
+
+impl StorageReader {
+    pub fn list_send_policy_rules(
+        &self,
+        account_id: Option<&str>,
+        enabled_only: bool,
+    ) -> Result<Vec<SendPolicyRuleDto>, AppError> {
+        let conn = self.conn()?;
+        let mut clauses: Vec<&'static str> = Vec::new();
+        let mut sql_params: Vec<SqlValue> = Vec::new();
+        if let Some(acc) = account_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("account_id = ?");
+            sql_params.push(SqlValue::Text(acc.to_string()));
+        }
+        if enabled_only {
+            clauses.push("enabled = 1");
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT rule_id, account_id, rule_kind, pattern_or_slug, locked_to_json,
+                    max_per_hour, max_per_day, enabled, created_by_ceo, created_at, updated_at
+             FROM send_policy_rules
+             {where_sql}
+             ORDER BY created_at ASC, rule_id ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_err("prepare list_send_policy_rules", e))?;
+        let rows = stmt
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)? != 0,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            })
+            .map_err(|e| map_err("query list_send_policy_rules", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                rule_id,
+                acc_id,
+                kind_str,
+                pattern_or_slug,
+                locked_json,
+                max_per_hour,
+                max_per_day,
+                enabled,
+                created_by_ceo,
+                created_at,
+                updated_at,
+            ) = row.map_err(|e| map_err("read send_policy_rule", e))?;
+            out.push(SendPolicyRuleDto {
+                rule_id,
+                account_id: acc_id,
+                rule_kind: kind_str.parse::<SendPolicyRuleKind>()?,
+                pattern_or_slug,
+                locked_to: serde_json::from_str(&locked_json).unwrap_or_default(),
+                max_per_hour,
+                max_per_day,
+                enabled,
+                created_by_ceo,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_send_policy_rule(&self, rule_id: &str) -> Result<SendPolicyRuleDto, AppError> {
+        let all = self.list_send_policy_rules(None, false)?;
+        all.into_iter()
+            .find(|r| r.rule_id == rule_id)
+            .ok_or_else(|| AppError::Storage(StorageError::NotFound(format!("send_policy_rule {rule_id}"))))
+    }
+
+    pub fn get_chat_confirm_enabled(&self) -> Result<bool, AppError> {
+        let conn = self.conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM system_kv WHERE key = 'send_policy:chat_confirm_enabled'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_err("get_chat_confirm_enabled", e))?;
+        Ok(val.as_deref().map(str::trim) == Some("true"))
+    }
+
+    pub fn count_policy_sends_since(
+        &self,
+        account_id: &str,
+        route: Option<SendPolicyRoute>,
+        rule_id: Option<&str>,
+        since_epoch: i64,
+    ) -> Result<usize, AppError> {
+        let conn = self.conn()?;
+        let mut clauses = vec![
+            "account_id = ?".to_string(),
+            "created_at >= ?".to_string(),
+            "status IN ('in_flight', 'sent', 'uncertain')".to_string(),
+        ];
+        let mut sql_params = vec![
+            SqlValue::Text(account_id.to_string()),
+            SqlValue::Integer(since_epoch),
+        ];
+        if let Some(rt) = route {
+            clauses.push("policy_route = ?".to_string());
+            sql_params.push(SqlValue::Text(rt.as_str().to_string()));
+        }
+        if let Some(rid) = rule_id {
+            clauses.push("rule_id = ?".to_string());
+            sql_params.push(SqlValue::Text(rid.to_string()));
+        }
+        let sql = format!(
+            "SELECT COUNT(*) FROM send_policy_audit_log WHERE {}",
+            clauses.join(" AND ")
+        );
+        let cnt: i64 = conn
+            .query_row(&sql, params_from_iter(sql_params.iter()), |r| r.get(0))
+            .map_err(|e| map_err("count_policy_sends_since", e))?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    pub fn list_recent_auto_sent_for_digest(
+        &self,
+        since_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<SendPolicyAuditDto>, AppError> {
+        let conn = self.conn()?;
+        let lim = limit.clamp(1, 50) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT audit_id, approval_id, account_id, policy_route, rule_id, cycle_key,
+                        content_sha256, execution_context, recipients_json, gmail_sent_msg_id,
+                        status, created_at
+                 FROM send_policy_audit_log
+                 WHERE created_at >= ?1 AND status IN ('sent', 'uncertain', 'denied')
+                 ORDER BY audit_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| map_err("prepare list_recent_auto_sent_for_digest", e))?;
+        let rows = stmt
+            .query_map(params![since_epoch, lim], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                ))
+            })
+            .map_err(|e| map_err("query list_recent_auto_sent_for_digest", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                audit_id,
+                approval_id,
+                account_id,
+                route_s,
+                rule_id,
+                cycle_key,
+                content_sha256,
+                ctx_s,
+                rec_json,
+                gmail_sent_msg_id,
+                status_s,
+                created_at,
+            ) = row.map_err(|e| map_err("read send_policy_audit_log", e))?;
+            out.push(SendPolicyAuditDto {
+                audit_id,
+                approval_id,
+                account_id,
+                policy_route: route_s.parse::<SendPolicyRoute>()?,
+                rule_id,
+                cycle_key,
+                content_sha256,
+                execution_context: ctx_s.parse::<PolicyExecutionContext>()?,
+                recipients: serde_json::from_str(&rec_json).unwrap_or_default(),
+                gmail_sent_msg_id,
+                status: status_s.parse::<PolicyAuditStatus>()?,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
 }

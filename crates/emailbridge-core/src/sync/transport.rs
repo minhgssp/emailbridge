@@ -56,12 +56,31 @@ pub trait MailTransport: Send + Sync {
         draft_id: &str,
     ) -> Result<Option<RemoteDraft>, TransportError>;
 
+    async fn get_draft_minimal(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        draft_id: &str,
+    ) -> Result<Option<RemoteDraft>, TransportError> {
+        self.get_draft(account_id, token, draft_id).await
+    }
+
     async fn create_draft(
         &self,
         account_id: &str,
         token: &SecretString,
         req: &DraftPayload,
     ) -> Result<RemoteDraft, TransportError>;
+
+    async fn create_draft_mime(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        req: &DraftPayload,
+        _raw_rfc2822: &[u8],
+    ) -> Result<RemoteDraft, TransportError> {
+        self.create_draft(account_id, token, req).await
+    }
 
     async fn update_draft(
         &self,
@@ -71,10 +90,64 @@ pub trait MailTransport: Send + Sync {
         req: &DraftPayload,
     ) -> Result<RemoteDraft, TransportError>;
 
+    async fn update_draft_mime(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        draft_id: &str,
+        req: &DraftPayload,
+        _raw_rfc2822: &[u8],
+    ) -> Result<RemoteDraft, TransportError> {
+        self.update_draft(account_id, token, draft_id, req).await
+    }
+
     async fn send_draft(
         &self,
         account_id: &str,
         token: &SecretString,
         draft_id: &str,
     ) -> Result<String, TransportError>;
+
+    async fn fetch_attachment_bytes(
+        &self,
+        _account_id: &str,
+        _token: &SecretString,
+        _gmail_msg_id: &str,
+        _gmail_att_id: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, TransportError> {
+        Err(TransportError::RemoteDeleted404)
+    }
+
+    async fn create_user_label(
+        &self,
+        _account_id: &str,
+        _token: &SecretString,
+        _name: &str,
+    ) -> Result<RemoteLabel, TransportError> {
+        Err(TransportError::BadRequest400(
+            "create_user_label not implemented on transport".to_string(),
+        ))
+    }
+
+    async fn rename_user_label(
+        &self,
+        _account_id: &str,
+        _token: &SecretString,
+        _gmail_label_id: &str,
+        _new_name: &str,
+    ) -> Result<RemoteLabel, TransportError> {
+        Err(TransportError::BadRequest400(
+            "rename_user_label not implemented on transport".to_string(),
+        ))
+    }
+
+    async fn lookup_thread_by_web_token(
+        &self,
+        _account_id: &str,
+        _token: &SecretString,
+        _web_token: &str,
+    ) -> Result<Option<String>, TransportError> {
+        Ok(None)
+    }
 }

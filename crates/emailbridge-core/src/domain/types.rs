@@ -313,6 +313,226 @@ impl FromStr for ProposedAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TriageCategory {
+    Knowledge,
+    Newsletter,
+    Action,
+    Trash,
+    Archive,
+    Other,
+}
+
+impl TriageCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriageCategory::Knowledge => "knowledge",
+            TriageCategory::Newsletter => "newsletter",
+            TriageCategory::Action => "action",
+            TriageCategory::Trash => "trash",
+            TriageCategory::Archive => "archive",
+            TriageCategory::Other => "other",
+        }
+    }
+}
+
+impl FromStr for TriageCategory {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "knowledge" => Ok(TriageCategory::Knowledge),
+            "newsletter" => Ok(TriageCategory::Newsletter),
+            "action" => Ok(TriageCategory::Action),
+            "trash" => Ok(TriageCategory::Trash),
+            "archive" => Ok(TriageCategory::Archive),
+            "other" => Ok(TriageCategory::Other),
+            other => Err(AppError::Validation(format!(
+                "invalid triage_category: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftBodyFormat {
+    #[default]
+    Plain,
+    Markdown,
+    Html,
+}
+
+impl DraftBodyFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DraftBodyFormat::Plain => "plain",
+            DraftBodyFormat::Markdown => "markdown",
+            DraftBodyFormat::Html => "html",
+        }
+    }
+}
+
+impl FromStr for DraftBodyFormat {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "plain" => Ok(DraftBodyFormat::Plain),
+            "markdown" => Ok(DraftBodyFormat::Markdown),
+            "html" => Ok(DraftBodyFormat::Html),
+            other => Err(AppError::Validation(format!(
+                "invalid body_format: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftKind {
+    #[default]
+    NewOrReply,
+    ReplyAll,
+    Forward,
+}
+
+impl DraftKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DraftKind::NewOrReply => "new_or_reply",
+            DraftKind::ReplyAll => "reply_all",
+            DraftKind::Forward => "forward",
+        }
+    }
+}
+
+impl FromStr for DraftKind {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "new_or_reply" => Ok(DraftKind::NewOrReply),
+            "reply_all" => Ok(DraftKind::ReplyAll),
+            "forward" => Ok(DraftKind::Forward),
+            other => Err(AppError::Validation(format!("invalid draft_kind: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CeoReviewStatus {
+    #[default]
+    Unreviewed,
+    Approved,
+    Rejected,
+}
+
+impl CeoReviewStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CeoReviewStatus::Unreviewed => "unreviewed",
+            CeoReviewStatus::Approved => "approved",
+            CeoReviewStatus::Rejected => "rejected",
+        }
+    }
+}
+
+impl FromStr for CeoReviewStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unreviewed" => Ok(CeoReviewStatus::Unreviewed),
+            "approved" => Ok(CeoReviewStatus::Approved),
+            "rejected" => Ok(CeoReviewStatus::Rejected),
+            other => Err(AppError::Validation(format!(
+                "invalid ceo_review_status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderClassification {
+    Vip,
+    Colleague,
+    Vendor,
+    Newsletter,
+    PromoSpam,
+    Automated,
+}
+
+impl SenderClassification {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SenderClassification::Vip => "vip",
+            SenderClassification::Colleague => "colleague",
+            SenderClassification::Vendor => "vendor",
+            SenderClassification::Newsletter => "newsletter",
+            SenderClassification::PromoSpam => "promo_spam",
+            SenderClassification::Automated => "automated",
+        }
+    }
+}
+
+impl FromStr for SenderClassification {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "vip" => Ok(SenderClassification::Vip),
+            "colleague" => Ok(SenderClassification::Colleague),
+            "vendor" => Ok(SenderClassification::Vendor),
+            "newsletter" => Ok(SenderClassification::Newsletter),
+            "promo_spam" => Ok(SenderClassification::PromoSpam),
+            "automated" => Ok(SenderClassification::Automated),
+            other => Err(AppError::Validation(format!(
+                "invalid sender classification: {other}"
+            ))),
+        }
+    }
+}
+
+/// Validates that forbidden `bcc` / `bcc_addrs` fields were not supplied on draft requests (`422`).
+pub fn validate_no_bcc(
+    bcc: &Option<serde_json::Value>,
+    bcc_addrs: &Option<serde_json::Value>,
+) -> Result<(), AppError> {
+    if matches!(bcc, Some(v) if !v.is_null()) || matches!(bcc_addrs, Some(v) if !v.is_null()) {
+        return Err(AppError::Validation(
+            "bcc recipients are prohibited by EmailBridge security policy".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachmentRef {
+    pub upload_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftUploadDto {
+    pub upload_id: String,
+    pub account_id: String,
+    pub uploaded_by: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub storage_relpath: String,
+    pub linked_approval_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TriageAction {
     Archive,
     Trash,
@@ -555,6 +775,18 @@ pub struct NewDraftApproval {
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
     pub body_text: String,
+    #[serde(default)]
+    pub body_format: DraftBodyFormat,
+    #[serde(default)]
+    pub body_html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachmentRef>,
+    #[serde(default)]
+    pub draft_kind: DraftKind,
+    #[serde(default)]
+    pub source_message_pk: Option<i64>,
+    #[serde(default)]
+    pub content_sha256: String,
     pub has_external_recipient: bool,
     pub created_by: String,
     pub now_epoch: i64,
@@ -646,6 +878,10 @@ pub struct RemoteDraft {
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
     pub body_text: String,
+    #[serde(default)]
+    pub body_format: DraftBodyFormat,
+    #[serde(default)]
+    pub body_html: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +892,12 @@ pub struct DraftPayload {
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
     pub body_text: String,
+    #[serde(default)]
+    pub body_format: DraftBodyFormat,
+    #[serde(default)]
+    pub body_html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachmentRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,6 +906,14 @@ pub struct DraftFinalContent {
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
     pub body_text: String,
+    #[serde(default)]
+    pub body_format: DraftBodyFormat,
+    #[serde(default)]
+    pub body_html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachmentRef>,
+    #[serde(default)]
+    pub content_sha256: String,
     pub has_external_recipient: bool,
 }
 
@@ -818,6 +1068,16 @@ pub struct ThreadListQuery {
     pub since: Option<i64>,
     #[serde(default)]
     pub note_prefix: Option<String>,
+    #[serde(default)]
+    pub needs_triage: Option<bool>,
+    #[serde(default)]
+    pub triage_category: Option<TriageCategory>,
+    #[serde(default)]
+    pub sender_domain: Option<String>,
+    #[serde(default)]
+    pub ceo_review_status: Option<CeoReviewStatus>,
+    #[serde(default)]
+    pub due_before: Option<i64>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
@@ -848,6 +1108,26 @@ pub struct ThreadSummaryDto {
     pub ai_priority: Option<AiPriority>,
     pub proposed_action: ProposedAction,
     pub ai_triage_note: Option<String>,
+    #[serde(default)]
+    pub triage_category: Option<TriageCategory>,
+    #[serde(default)]
+    pub ai_summary: Option<String>,
+    #[serde(default)]
+    pub ai_rationale: Option<String>,
+    #[serde(default)]
+    pub ai_confidence: Option<i64>,
+    #[serde(default)]
+    pub action_due_at: Option<i64>,
+    #[serde(default)]
+    pub ai_triaged_msg_at: Option<i64>,
+    #[serde(default)]
+    pub last_sender_email: String,
+    #[serde(default)]
+    pub last_sender_domain: String,
+    #[serde(default)]
+    pub ceo_review_status: CeoReviewStatus,
+    #[serde(default)]
+    pub ceo_feedback_note: Option<String>,
     #[serde(default)]
     pub total_size_bytes: i64,
     pub labels: Vec<LabelDto>,
@@ -896,6 +1176,151 @@ pub struct PatchAiNoteReq {
     pub ai_priority: Option<AiPriority>,
     pub proposed_action: ProposedAction,
     pub ai_triage_note: Option<String>,
+    #[serde(default)]
+    pub triage_category: Option<TriageCategory>,
+    #[serde(default)]
+    pub ai_summary: Option<String>,
+    #[serde(default)]
+    pub ai_rationale: Option<String>,
+    #[serde(default)]
+    pub ai_confidence: Option<i64>,
+    #[serde(default)]
+    pub action_due_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAiTriageItem {
+    pub thread_pk: i64,
+    pub ai_priority: Option<AiPriority>,
+    pub proposed_action: ProposedAction,
+    pub ai_triage_note: Option<String>,
+    #[serde(default)]
+    pub triage_category: Option<TriageCategory>,
+    #[serde(default)]
+    pub ai_summary: Option<String>,
+    #[serde(default)]
+    pub ai_rationale: Option<String>,
+    #[serde(default)]
+    pub ai_confidence: Option<i64>,
+    #[serde(default)]
+    pub action_due_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAiTriageReq {
+    pub items: Vec<BatchAiTriageItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CeoReviewReq {
+    pub status: CeoReviewStatus,
+    #[serde(default)]
+    pub feedback_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateLabelReq {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameLabelReq {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveUrlQuery {
+    pub url: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitiesRes {
+    pub api_version: String,
+    pub schema_version: i64,
+    pub phase: String,
+    pub commands: Vec<String>,
+    pub limits: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderProfileDto {
+    pub profile_id: String,
+    pub account_id: String,
+    pub match_kind: String,
+    pub match_value: String,
+    pub classification: SenderClassification,
+    pub default_priority: Option<AiPriority>,
+    pub default_proposed_action: Option<ProposedAction>,
+    pub notes: String,
+    pub updated_by: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertSenderProfileReq {
+    pub account_id: String,
+    pub match_kind: String,
+    pub match_value: String,
+    pub classification: SenderClassification,
+    #[serde(default)]
+    pub default_priority: Option<AiPriority>,
+    #[serde(default)]
+    pub default_proposed_action: Option<ProposedAction>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopSenderStatDto {
+    pub account_id: String,
+    pub sender_email: String,
+    pub sender_domain: String,
+    pub message_count: i64,
+    pub thread_count: i64,
+    pub total_raw_bytes: i64,
+    pub last_sent_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActionLogDto {
+    pub action_id: i64,
+    pub actor_role: String,
+    pub command: String,
+    pub account_id: Option<String>,
+    pub target_type: String,
+    pub target_id: String,
+    pub summary: String,
+    pub rationale: String,
+    pub diff_json: serde_json::Value,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAgentActionLog {
+    pub actor_role: String,
+    pub command: String,
+    pub account_id: Option<String>,
+    pub target_type: String,
+    pub target_id: String,
+    pub summary: String,
+    pub rationale: String,
+    pub diff_json: serde_json::Value,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackItemDto {
+    pub item_kind: String,
+    pub id: String,
+    pub account_id: String,
+    pub title: String,
+    pub ceo_review_status: String,
+    pub ceo_feedback_note: Option<String>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -917,6 +1342,20 @@ pub struct CreateDraftReq {
     pub to_addrs: Vec<String>,
     pub cc_addrs: Option<Vec<String>>,
     pub body_text: String,
+    #[serde(default)]
+    pub body_format: DraftBodyFormat,
+    #[serde(default)]
+    pub attachment_upload_ids: Vec<String>,
+    #[serde(default)]
+    pub draft_kind: DraftKind,
+    #[serde(default)]
+    pub source_message_pk: Option<i64>,
+    #[serde(default)]
+    pub forward_attachment_ids: Vec<i64>,
+    #[serde(default)]
+    pub bcc: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bcc_addrs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -925,6 +1364,14 @@ pub struct PatchDraftReq {
     pub to_addrs: Option<Vec<String>>,
     pub cc_addrs: Option<Vec<String>>,
     pub body_text: Option<String>,
+    #[serde(default)]
+    pub body_format: Option<DraftBodyFormat>,
+    #[serde(default)]
+    pub attachment_upload_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub bcc: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bcc_addrs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,6 +1381,14 @@ pub struct ApproveSendReq {
     pub to_addrs: Option<Vec<String>>,
     pub cc_addrs: Option<Vec<String>>,
     pub body_text: Option<String>,
+    #[serde(default)]
+    pub body_format: Option<DraftBodyFormat>,
+    #[serde(default)]
+    pub attachment_upload_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub bcc: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bcc_addrs: Option<serde_json::Value>,
     #[serde(default)]
     pub confirm_external_recipient: bool,
 }
@@ -949,11 +1404,284 @@ pub struct DraftApprovalDto {
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
     pub body_text: String,
+    #[serde(default)]
+    pub body_format: DraftBodyFormat,
+    #[serde(default)]
+    pub body_html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachmentRef>,
+    #[serde(default)]
+    pub draft_kind: DraftKind,
+    #[serde(default)]
+    pub source_message_pk: Option<i64>,
+    #[serde(default)]
+    pub content_sha256: String,
+    #[serde(default)]
+    pub ceo_feedback_note: Option<String>,
     pub has_external_recipient: bool,
     pub status: DraftStatus,
     pub created_by: String,
     pub gmail_sent_msg_id: Option<String>,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_policy_route: Option<SendPolicyRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_eligibility: Option<PolicyEligibilityDto>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendPolicyRoute {
+    CeoWeb,
+    ScheduledProfile,
+    Whitelist,
+    ChatConfirmStandard,
+}
+
+impl SendPolicyRoute {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SendPolicyRoute::CeoWeb => "ceo_web",
+            SendPolicyRoute::ScheduledProfile => "scheduled_profile",
+            SendPolicyRoute::Whitelist => "whitelist",
+            SendPolicyRoute::ChatConfirmStandard => "chat_confirm_standard",
+        }
+    }
+}
+
+impl FromStr for SendPolicyRoute {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ceo_web" => Ok(SendPolicyRoute::CeoWeb),
+            "scheduled_profile" => Ok(SendPolicyRoute::ScheduledProfile),
+            "whitelist" => Ok(SendPolicyRoute::Whitelist),
+            "chat_confirm_standard" => Ok(SendPolicyRoute::ChatConfirmStandard),
+            other => Err(AppError::Validation(format!(
+                "invalid send_policy_route: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendPolicyRuleKind {
+    ScheduledProfile,
+    WhitelistEmail,
+    WhitelistDomain,
+}
+
+impl SendPolicyRuleKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SendPolicyRuleKind::ScheduledProfile => "scheduled_profile",
+            SendPolicyRuleKind::WhitelistEmail => "whitelist_email",
+            SendPolicyRuleKind::WhitelistDomain => "whitelist_domain",
+        }
+    }
+}
+
+impl FromStr for SendPolicyRuleKind {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "scheduled_profile" => Ok(SendPolicyRuleKind::ScheduledProfile),
+            "whitelist_email" => Ok(SendPolicyRuleKind::WhitelistEmail),
+            "whitelist_domain" => Ok(SendPolicyRuleKind::WhitelistDomain),
+            other => Err(AppError::Validation(format!(
+                "invalid send_policy_rule_kind: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyExecutionContext {
+    InteractiveChat,
+    ScheduledRunner,
+    WhitelistAuto,
+}
+
+impl PolicyExecutionContext {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PolicyExecutionContext::InteractiveChat => "interactive_chat",
+            PolicyExecutionContext::ScheduledRunner => "scheduled_runner",
+            PolicyExecutionContext::WhitelistAuto => "whitelist_auto",
+        }
+    }
+}
+
+impl FromStr for PolicyExecutionContext {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "interactive_chat" => Ok(PolicyExecutionContext::InteractiveChat),
+            "scheduled_runner" => Ok(PolicyExecutionContext::ScheduledRunner),
+            "whitelist_auto" => Ok(PolicyExecutionContext::WhitelistAuto),
+            other => Err(AppError::Validation(format!(
+                "invalid execution_context: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyAuditStatus {
+    InFlight,
+    Sent,
+    Uncertain,
+    Denied,
+}
+
+impl PolicyAuditStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PolicyAuditStatus::InFlight => "in_flight",
+            PolicyAuditStatus::Sent => "sent",
+            PolicyAuditStatus::Uncertain => "uncertain",
+            PolicyAuditStatus::Denied => "denied",
+        }
+    }
+}
+
+impl FromStr for PolicyAuditStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "in_flight" => Ok(PolicyAuditStatus::InFlight),
+            "sent" => Ok(PolicyAuditStatus::Sent),
+            "uncertain" => Ok(PolicyAuditStatus::Uncertain),
+            "denied" => Ok(PolicyAuditStatus::Denied),
+            other => Err(AppError::Validation(format!(
+                "invalid policy audit status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPolicyRuleDto {
+    pub rule_id: String,
+    pub account_id: String,
+    pub rule_kind: SendPolicyRuleKind,
+    pub pattern_or_slug: String,
+    pub locked_to: Vec<String>,
+    pub max_per_hour: i64,
+    pub max_per_day: i64,
+    pub enabled: bool,
+    pub created_by_ceo: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSendPolicyRuleReq {
+    pub account_id: String,
+    pub rule_kind: SendPolicyRuleKind,
+    pub pattern_or_slug: String,
+    #[serde(default)]
+    pub locked_to: Vec<String>,
+    pub max_per_hour: Option<i64>,
+    pub max_per_day: Option<i64>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UpdateSendPolicyRuleReq {
+    pub pattern_or_slug: Option<String>,
+    pub locked_to: Option<Vec<String>>,
+    pub max_per_hour: Option<i64>,
+    pub max_per_day: Option<i64>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatConfirmToggleReq {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSendPoliciesRes {
+    pub chat_confirm_enabled: bool,
+    pub account_max_per_hour: usize,
+    pub chat_confirm_max_per_hour: usize,
+    pub rules: Vec<SendPolicyRuleDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyEligibilityDto {
+    pub whitelist_eligible: bool,
+    pub matching_rule_ids: Vec<String>,
+    pub unmatched_recipients: Vec<String>,
+    pub chat_confirm_eligible: bool,
+    pub chat_confirm_blocked_reason: Option<String>,
+    pub account_hourly_remaining: usize,
+    pub chat_confirm_hourly_remaining: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyCheckRes {
+    pub approval_id: String,
+    pub account_id: String,
+    pub status: DraftStatus,
+    pub content_sha256: String,
+    pub updated_at: i64,
+    pub eligibility: PolicyEligibilityDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySendReq {
+    pub policy_route: SendPolicyRoute,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub cycle_key: Option<String>,
+    #[serde(default)]
+    pub expected_content_sha256: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub bcc: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bcc_addrs: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPolicyAuditDto {
+    pub audit_id: i64,
+    pub approval_id: String,
+    pub account_id: String,
+    pub policy_route: SendPolicyRoute,
+    pub rule_id: Option<String>,
+    pub cycle_key: Option<String>,
+    pub content_sha256: String,
+    pub execution_context: PolicyExecutionContext,
+    pub recipients: Vec<String>,
+    pub gmail_sent_msg_id: Option<String>,
+    pub status: PolicyAuditStatus,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPolicyAuditAttempt {
+    pub approval_id: String,
+    pub account_id: String,
+    pub policy_route: SendPolicyRoute,
+    pub rule_id: Option<String>,
+    pub cycle_key: Option<String>,
+    pub content_sha256: String,
+    pub execution_context: PolicyExecutionContext,
+    pub recipients: Vec<String>,
+    pub status: PolicyAuditStatus,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,9 +1691,17 @@ pub struct SendReceiptDto {
     pub sent_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DismissDraftReq {
+    #[serde(default)]
+    pub ceo_feedback_note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchDismissReq {
     pub approval_ids: Vec<String>,
+    #[serde(default)]
+    pub ceo_feedback_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

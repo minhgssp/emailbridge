@@ -7,11 +7,29 @@ import {
   KillSwitchMode,
   api,
 } from '../api';
+import { Lang, t } from '../i18n';
 
 interface DraftQueueProps {
   accounts: AccountSummaryDto[];
   killSwitchMode: KillSwitchMode;
   onPendingCountChange?: (count: number) => void;
+  lang?: Lang;
+}
+
+function buildIsolatedHtmlSrcDoc(bodyHtml: string): string {
+  return (
+    '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">' +
+    '<style>body{font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.5;color:#142033;margin:10px;}a{color:#1a56db;}table{border-collapse:collapse;}td,th{border:1px solid #d9e1ec;padding:4px 8px;}</style>' +
+    `</head><body>${bodyHtml}</body></html>`
+  );
+}
+
+function formatAttSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
 interface DraftEditState {
@@ -56,6 +74,7 @@ export function DraftQueue({
   accounts,
   killSwitchMode,
   onPendingCountChange,
+  lang = 'vi',
 }: DraftQueueProps) {
   const [statusFilter, setStatusFilter] = useState<DraftStatus | 'all'>('pending_ceo');
   const [drafts, setDrafts] = useState<DraftApprovalDto[]>([]);
@@ -66,6 +85,40 @@ export function DraftQueue({
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'warn' | 'error'; text: string } | null>(
     null,
   );
+  const [batchFeedback, setBatchFeedback] = useState<string>('');
+  const [dismissNotes, setDismissNotes] = useState<Record<string, string>>({});
+  const [rawEditIds, setRawEditIds] = useState<Set<string>>(new Set());
+
+  const tr = t(lang);
+
+  const handleDismissSingle = async (d: DraftApprovalDto) => {
+    if (killSwitchMode !== 'normal') {
+      setStatusMsg({ kind: 'warn', text: `KILL_SWITCH đang ở chế độ ${killSwitchMode}.` });
+      return;
+    }
+    setBusyId(d.approval_id);
+    setStatusMsg(null);
+    try {
+      const note = dismissNotes[d.approval_id] ?? '';
+      await api.dismissDraft(d.approval_id, note);
+      setStatusMsg({ kind: 'ok', text: `Đã hủy nháp ${d.approval_id}.` });
+      await loadDrafts();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `[${err.status}] ${err.message}` : String(err);
+      setStatusMsg({ kind: 'error', text: msg });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleRawEdit = (id: string) => {
+    setRawEditIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const accountEmailById = useMemo(() => {
     const map = new Map<string, string>();
@@ -273,7 +326,8 @@ export function DraftQueue({
     setBusyId('batch_dismiss');
     setStatusMsg(null);
     try {
-      await api.batchDismissDrafts(ids);
+      await api.batchDismissDrafts(ids, batchFeedback);
+      setBatchFeedback('');
       setStatusMsg({ kind: 'ok', text: `Đã hủy ${ids.length} nháp.` });
       await loadDrafts();
     } catch (err) {
@@ -304,6 +358,13 @@ export function DraftQueue({
         </div>
 
         <div class="action-group">
+          <input
+            type="text"
+            class="input"
+            placeholder={tr.feedbackPlaceholder}
+            value={batchFeedback}
+            onInput={(e) => setBatchFeedback((e.target as HTMLInputElement).value)}
+          />
           <button
             type="button"
             class="btn btn-sm"
@@ -318,7 +379,7 @@ export function DraftQueue({
             disabled={writeBlocked || busyId !== null || selectedIds.size === 0}
             onClick={() => void handleBatchDismiss()}
           >
-            Batch Dismiss ({selectedIds.size})
+            {tr.batchDismissBtn} ({selectedIds.size})
           </button>
         </div>
       </div>
@@ -380,6 +441,12 @@ export function DraftQueue({
                     )}
                     <strong>{accountLabel}</strong>
                     <span class="badge badge-p2">{d.created_by}</span>
+                    {d.draft_kind && d.draft_kind !== 'new_or_reply' && (
+                      <span class="badge badge-p1">{d.draft_kind}</span>
+                    )}
+                    {d.body_format && (
+                      <span class="badge badge-none">{d.body_format}</span>
+                    )}
                     <span
                       class={`badge ${
                         d.status === 'pending_ceo'
@@ -393,11 +460,24 @@ export function DraftQueue({
                     >
                       {d.status}
                     </span>
+                    {d.send_policy_route && (
+                      <span class="badge badge-p2">route:{d.send_policy_route}</span>
+                    )}
+                    {editable && d.policy_eligibility && (
+                      <>
+                        {d.policy_eligibility.whitelist_eligible && (
+                          <span class="badge badge-ks-normal">Whitelist Auto-Send OK</span>
+                        )}
+                        {d.policy_eligibility.chat_confirm_eligible && (
+                          <span class="badge badge-p1">Chat-Confirm OK</span>
+                        )}
+                      </>
+                    )}
                     {dirty && <span class="badge badge-p0">Chưa lưu cục bộ</span>}
                   </div>
 
                   <div class="muted" style="font-size:12px;">
-                    Cập nhật: {formatEpoch(d.updated_at)} · Draft <span class="mono">{d.gmail_draft_id}</span>
+                    ID: <span class="mono">{d.approval_id}</span> · Cập nhật: {formatEpoch(d.updated_at)} · Draft <span class="mono">{d.gmail_draft_id}</span>
                   </div>
                 </div>
 
@@ -446,19 +526,77 @@ export function DraftQueue({
                   </div>
                 </div>
 
-                <div class="field">
-                  <label>Nội dung văn bản (body_text)</label>
-                  <textarea
-                    class="textarea"
-                    disabled={!editable || busy}
-                    value={edit.bodyText}
-                    onInput={(e) =>
-                      updateEdit(d.approval_id, {
-                        bodyText: (e.target as HTMLTextAreaElement).value,
-                      })
-                    }
-                  />
-                </div>
+                {d.body_html ? (
+                  <div class="field">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                      <label>Xem trước nội dung HTML an toàn (sandboxed iframe)</label>
+                      {editable && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => toggleRawEdit(d.approval_id)}
+                        >
+                          {rawEditIds.has(d.approval_id) ? 'Ẩn khung sửa thô' : 'Sửa nội dung thô'}
+                        </button>
+                      )}
+                    </div>
+                    <iframe
+                      sandbox=""
+                      title={`Draft preview ${d.approval_id}`}
+                      class="draft-html-frame"
+                      srcDoc={buildIsolatedHtmlSrcDoc(d.body_html)}
+                    />
+                    {(!editable || rawEditIds.has(d.approval_id)) && (
+                      <textarea
+                        class="textarea"
+                        style="margin-top:8px;"
+                        disabled={!editable || busy}
+                        value={edit.bodyText}
+                        onInput={(e) =>
+                          updateEdit(d.approval_id, {
+                            bodyText: (e.target as HTMLTextAreaElement).value,
+                          })
+                        }
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <div class="field">
+                    <label>Nội dung văn bản (body_text)</label>
+                    <textarea
+                      class="textarea"
+                      disabled={!editable || busy}
+                      value={edit.bodyText}
+                      onInput={(e) =>
+                        updateEdit(d.approval_id, {
+                          bodyText: (e.target as HTMLTextAreaElement).value,
+                        })
+                      }
+                    />
+                  </div>
+                )}
+
+                {d.attachments && d.attachments.length > 0 && (
+                  <div style="margin:8px 0;">
+                    <strong style="font-size:12px;">Đính kèm nháp ({d.attachments.length}):</strong>
+                    <ul class="att-list">
+                      {d.attachments.map((att, idx) => (
+                        <li key={`${d.approval_id}-att-${idx}`} class="att-item">
+                          <span>
+                            {att.filename} <span class="muted">({att.mime_type})</span>
+                          </span>
+                          <span class="mono">{formatAttSize(att.size_bytes)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {d.ceo_feedback_note && (
+                  <div class="row-note" style="margin-bottom:8px;">
+                    <strong>CEO Feedback:</strong> {d.ceo_feedback_note}
+                  </div>
+                )}
 
                 {d.has_external_recipient && (
                   <div class="ext-warning" role="alert">
@@ -484,27 +622,52 @@ export function DraftQueue({
                 )}
 
                 {editable && (
-                  <div class="action-group" style="justify-content:flex-end; margin-top:10px;">
-                    <button
-                      type="button"
-                      class="btn"
-                      disabled={writeBlocked || busy || !dirty}
-                      onClick={() => void handleSaveLocal(d)}
-                    >
-                      Lưu Nháp Cục Bộ
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      disabled={
-                        writeBlocked ||
-                        busy ||
-                        (d.has_external_recipient && !edit.confirmExternal)
-                      }
-                      onClick={() => void handleApproveSend(d)}
-                    >
-                      {busy ? 'Đang gửi...' : 'Duyệt & Gửi'}
-                    </button>
+                  <div class="action-group" style="justify-content:space-between; margin-top:10px;">
+                    <div class="action-group">
+                      <input
+                        type="text"
+                        class="input"
+                        placeholder={tr.feedbackPlaceholder}
+                        disabled={busy}
+                        value={dismissNotes[d.approval_id] ?? ''}
+                        onInput={(e) =>
+                          setDismissNotes((prev) => ({
+                            ...prev,
+                            [d.approval_id]: (e.target as HTMLInputElement).value,
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        disabled={writeBlocked || busy}
+                        onClick={() => void handleDismissSingle(d)}
+                      >
+                        {tr.dismissBtn}
+                      </button>
+                    </div>
+                    <div class="action-group">
+                      <button
+                        type="button"
+                        class="btn"
+                        disabled={writeBlocked || busy || !dirty}
+                        onClick={() => void handleSaveLocal(d)}
+                      >
+                        {tr.saveLocalBtn}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-primary"
+                        disabled={
+                          writeBlocked ||
+                          busy ||
+                          (d.has_external_recipient && !edit.confirmExternal)
+                        }
+                        onClick={() => void handleApproveSend(d)}
+                      >
+                        {busy ? 'Đang gửi...' : tr.approveSend}
+                      </button>
+                    </div>
                   </div>
                 )}
 

@@ -1,8 +1,9 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use emailbridge_core::domain::types::{AppError, KillSwitchMode, StorageError};
 use emailbridge_core::domain::vault::hash_passphrase;
 use emailbridge_core::storage::{
-    spawn_single_writer, BackupManager, DbWriteCommand, StorageReader, VaultData, VaultFileStore,
+    spawn_single_writer, BackupManager, DbWriteCommand, DraftUploadDiskStore, StorageReader,
+    VaultData, VaultFileStore,
 };
 use emailbridge_core::sync::{
     AccountSyncActor, DraftApprovalEngine, GmailHttp2Config, GmailHttp2Transport, OAuthConfig,
@@ -28,18 +29,25 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const DEFAULT_KEY_FILE: &str = "/etc/emailbridge/master.key";
 const DEFAULT_DATA_DIR: &str = "/var/lib/emailbridge";
-const DEFAULT_BACKUP_DIR: &str = "/var/backups/emailbridge";
+const DEFAULT_BACKUP_DIR: &str = "/mnt/acer_data/backups/email";
 const DEFAULT_SOCKET_PATH: &str = "/run/emailbridge/http.sock";
 
 #[derive(Parser)]
 #[command(
     name = "emailbridge",
     version,
-    about = "EmailBridge v4.2.0 Zero-Trust Server & Vault CLI"
+    about = "EmailBridge v4.3.0 Zero-Trust Server & Vault CLI"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum TokenRotateRole {
+    Interactive,
+    Background,
+    Both,
 }
 
 #[derive(Subcommand)]
@@ -77,6 +85,15 @@ enum Commands {
         backup_dir: PathBuf,
         #[arg(long = "keep", default_value_t = 14)]
         keep: usize,
+    },
+    /// Rotate AI interactive and/or background tokens without touching OAuth credentials or master.key.
+    RotateAiTokens {
+        #[arg(long = "key-file", env = "EMAILBRIDGE_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        #[arg(long = "data-dir", env = "EMAILBRIDGE_DATA_DIR", default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+        #[arg(long = "role", value_enum, default_value_t = TokenRotateRole::Both)]
+        role: TokenRotateRole,
     },
     /// Boot-reconcile approvals and serve HTTP API + embedded Preact UI over a Unix socket.
     Serve {
@@ -127,6 +144,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             keep,
         } => {
             cmd_backup(key_file.as_deref(), &data_dir, &backup_dir, keep)?;
+        }
+        Commands::RotateAiTokens {
+            key_file,
+            data_dir,
+            role,
+        } => {
+            cmd_rotate_ai_tokens(key_file.as_deref(), &data_dir, role)?;
         }
         Commands::Serve {
             socket,
@@ -335,11 +359,17 @@ fn cmd_init_vault(
     let ceo_passphrase_argon2 = hash_passphrase(&passphrase)?;
 
     let mut master_key = [0u8; 32];
-    let mut ai_token_bytes = [0u8; 32];
+    let mut ai_int_bytes = [0u8; 32];
+    let mut ai_bg_bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut master_key);
-    rand::rngs::OsRng.fill_bytes(&mut ai_token_bytes);
-    let ai_agent_token = format!("eb_ai_{}", hex::encode(ai_token_bytes));
-    let ai_agent_token_sha256 = hex::encode(Sha256::digest(ai_agent_token.as_bytes()));
+    rand::rngs::OsRng.fill_bytes(&mut ai_int_bytes);
+    rand::rngs::OsRng.fill_bytes(&mut ai_bg_bytes);
+    let ai_interactive_token = format!("eb_ai_int_{}", hex::encode(ai_int_bytes));
+    let ai_background_token = format!("eb_ai_bg_{}", hex::encode(ai_bg_bytes));
+    let ai_interactive_token_sha256 =
+        hex::encode(Sha256::digest(ai_interactive_token.as_bytes()));
+    let ai_background_token_sha256 =
+        hex::encode(Sha256::digest(ai_background_token.as_bytes()));
 
     write_master_key_0400(key_path, &master_key, force)?;
 
@@ -364,7 +394,9 @@ fn cmd_init_vault(
         tailscale_allowlist: allowlist.clone(),
         allowed_origin: allowed_origin.trim().trim_end_matches('/').to_string(),
         trusted_internal_emails: trusted_internal,
-        ai_agent_token_sha256,
+        ai_agent_token_sha256: ai_background_token_sha256.clone(),
+        ai_interactive_token_sha256,
+        ai_background_token_sha256,
         ceo_passphrase_argon2,
         google_client_id,
         google_client_secret,
@@ -379,7 +411,9 @@ fn cmd_init_vault(
     let _ = jh.join();
 
     let summary = serde_json::json!({
-        "ai_agent_token": ai_agent_token,
+        "ai_agent_token": ai_background_token,
+        "ai_background_token": ai_background_token,
+        "ai_interactive_token": ai_interactive_token,
         "key_file": key_path.display().to_string(),
         "vault_file": vault_path.display().to_string(),
         "db_file": db_path.display().to_string(),
@@ -387,6 +421,62 @@ fn cmd_init_vault(
         "allowed_origin": allowed_origin
     });
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    Ok(())
+}
+
+fn gen_prefixed_token(prefix: &str) -> (String, String) {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    let token = format!("{prefix}{}", hex::encode(raw));
+    let hash = hex::encode(Sha256::digest(token.as_bytes()));
+    (token, hash)
+}
+
+fn cmd_rotate_ai_tokens(
+    cli_key_file: Option<&Path>,
+    data_dir: &Path,
+    role: TokenRotateRole,
+) -> Result<(), AppError> {
+    let mut master_key = load_master_key(cli_key_file)?;
+    let vault_path = data_dir.join("credential_vault.enc");
+    let store_res = VaultFileStore::open(&vault_path, master_key);
+    master_key.fill(0);
+    let store = store_res?;
+
+    let mut out = serde_json::Map::new();
+    let new_int = if matches!(role, TokenRotateRole::Interactive | TokenRotateRole::Both) {
+        Some(gen_prefixed_token("eb_ai_int_"))
+    } else {
+        None
+    };
+    let new_bg = if matches!(role, TokenRotateRole::Background | TokenRotateRole::Both) {
+        Some(gen_prefixed_token("eb_ai_bg_"))
+    } else {
+        None
+    };
+
+    store.update(|data| {
+        if let Some((_, ref hash)) = new_int {
+            data.ai_interactive_token_sha256 = hash.clone();
+        }
+        if let Some((_, ref hash)) = new_bg {
+            data.ai_background_token_sha256 = hash.clone();
+            data.ai_agent_token_sha256.clear();
+        }
+        Ok(())
+    })?;
+
+    if let Some((tok, _)) = new_int {
+        out.insert("ai_interactive_token".into(), serde_json::Value::String(tok));
+    }
+    if let Some((tok, _)) = new_bg {
+        out.insert("ai_background_token".into(), serde_json::Value::String(tok));
+    }
+    out.insert(
+        "accounts_preserved".into(),
+        serde_json::json!(store.snapshot().accounts.len()),
+    );
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
     Ok(())
 }
 
@@ -488,14 +578,18 @@ async fn cmd_serve(
         writer.clone(),
         kill_switch_cache.clone(),
     ));
-    let draft_engine = Arc::new(DraftApprovalEngine::new(
-        transport.clone(),
-        oauth.clone(),
-        reader.clone(),
-        writer.clone(),
-        vault.clone(),
-        kill_switch_cache.clone(),
-    ));
+    let uploads_store = DraftUploadDiskStore::new(data_dir.join(".draft_uploads"))?;
+    let draft_engine = Arc::new(
+        DraftApprovalEngine::new(
+            transport.clone(),
+            oauth.clone(),
+            reader.clone(),
+            writer.clone(),
+            vault.clone(),
+            kill_switch_cache.clone(),
+        )
+        .with_uploads_store(uploads_store.clone()),
+    );
 
     // BOOT_INIT: reconcile all stuck `approved_sending` records BEFORE binding HTTP socket.
     let boot_reconciled = draft_engine.reconcile_stuck_approvals(None).await?;
@@ -515,8 +609,9 @@ async fn cmd_serve(
         }
     });
 
-    // 15-minute Single-Writer maintenance GC + WAL checkpoint timer.
+    // 15-minute Single-Writer maintenance GC + WAL checkpoint + 24h orphan upload sweep timer.
     let writer_bg = writer.clone();
+    let uploads_bg = uploads_store.clone();
     let gc_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(900));
         interval.tick().await;
@@ -531,6 +626,22 @@ async fn cmd_serve(
                 .await
             {
                 tracing::warn!(error = %err, "periodic maintenance gc failed");
+            }
+            match writer_bg
+                .call(|reply| DbWriteCommand::SweepOrphanDraftUploads {
+                    older_than_epoch: now - 86_400,
+                    reply,
+                })
+                .await
+            {
+                Ok(relpaths) if !relpaths.is_empty() => {
+                    let removed = uploads_bg.delete_staging_files(&relpaths);
+                    tracing::info!(removed, "swept expired unlinked draft uploads");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "sweep orphan draft uploads failed");
+                }
             }
         }
     });
@@ -586,17 +697,20 @@ async fn cmd_serve(
     #[cfg(unix)]
     fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))?;
 
-    let state = Arc::new(AppState::new(
-        reader,
-        writer.clone(),
-        vault,
-        transport,
-        oauth,
-        sync_actor,
-        draft_engine,
-        kill_switch_cache,
-        backup_dir.to_path_buf(),
-    ));
+    let state = Arc::new(
+        AppState::new(
+            reader,
+            writer.clone(),
+            vault,
+            transport,
+            oauth,
+            sync_actor,
+            draft_engine,
+            kill_switch_cache,
+            backup_dir.to_path_buf(),
+        )
+        .with_uploads_store(uploads_store),
+    );
 
     tracing::info!(socket = %socket_path.display(), "emailbridge server listening");
     serve_unix_listener(listener, state, shutdown_signal()).await?;

@@ -1,14 +1,19 @@
 use crate::domain::normalize::split_latest_quoted;
-use crate::domain::types::{AppError, AttachmentMetaInput, ParsedTextMessage};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::domain::types::{AppError, AttachmentMetaInput, DraftBodyFormat, DraftPayload, ParsedTextMessage};
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use percent_encoding::percent_decode_str;
+use pulldown_cmark::{html as cmark_html, Options as CmarkOptions, Parser as CmarkParser};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use url::Url;
 
 pub const MAX_GMAIL_FULL_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DRAFT_ATTACHMENT_COUNT: usize = 5;
+pub const MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES: usize = 10 * 1024 * 1024;
 pub const METADATA_FALLBACK_NOTICE: &str =
     "[Nội dung vượt ngưỡng 4 MiB — bấm Mở trên Gmail ↗ để xem chi tiết]";
 
@@ -392,8 +397,192 @@ pub fn extract_email_addr(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
-fn email_domain(addr: &str) -> &str {
+pub fn email_domain(addr: &str) -> &str {
     addr.rsplit_once('@').map(|(_, dom)| dom).unwrap_or("")
+}
+
+pub fn extract_email_and_domain(raw: &str) -> (String, String) {
+    let email = extract_email_addr(raw);
+    let domain = email_domain(&email).to_string();
+    (email, domain)
+}
+
+/// Normalizes Gmail / Googlemail addresses (`dots` ignored and `+tag` stripped in local-part).
+pub fn normalize_gmail_identity(raw: &str) -> String {
+    let email = extract_email_addr(raw);
+    let Some((local, dom)) = email.rsplit_once('@') else {
+        return email;
+    };
+    if dom == "gmail.com" || dom == "googlemail.com" {
+        let base_local = local.split('+').next().unwrap_or(local).replace('.', "");
+        format!("{base_local}@gmail.com")
+    } else {
+        email
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedGmailUrl {
+    pub account_hint: Option<String>,
+    pub thread_or_msg_token: String,
+    pub is_web_token: bool,
+}
+
+/// Parses Gmail Web UI URLs (`.../mail/u/0/#inbox/FMfcgz...`, `.../mail/u/user%40dom/#all/18f...`).
+pub fn parse_gmail_web_url(raw_url: &str) -> Result<ParsedGmailUrl, AppError> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| AppError::Validation(format!("invalid gmail url: {e}")))?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "mail.google.com" {
+        return Err(AppError::Validation(format!(
+            "unsupported host '{host}': expected mail.google.com"
+        )));
+    }
+
+    let mut account_hint: Option<String> = None;
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.collect())
+        .unwrap_or_default();
+    if let Some(u_idx) = segments.iter().position(|&seg| seg == "u") {
+        if let Some(raw_user) = segments.get(u_idx + 1) {
+            let decoded = percent_decode_str(raw_user).decode_utf8_lossy().to_string();
+            let norm = extract_email_addr(&decoded);
+            if norm.contains('@') {
+                account_hint = Some(norm);
+            }
+        }
+    }
+
+    let frag = parsed
+        .fragment()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Validation("gmail url missing thread fragment".to_string()))?;
+
+    let token_raw = frag
+        .split('?')
+        .next()
+        .unwrap_or(frag)
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Validation("gmail url missing thread token".to_string()))?;
+    let token = percent_decode_str(token_raw).decode_utf8_lossy().to_string();
+
+    if token.len() < 6 || token.len() > 128 || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(AppError::Validation(format!(
+            "invalid gmail web url thread token: {token}"
+        )));
+    }
+
+    let is_hex16 = token.len() == 16 && token.chars().all(|c| c.is_ascii_hexdigit());
+    let is_web_token = !is_hex16 && (token.starts_with("FMfcg") || token.starts_with("Msg-"));
+
+    Ok(ParsedGmailUrl {
+        account_hint,
+        thread_or_msg_token: token,
+        is_web_token,
+    })
+}
+
+static FORBIDDEN_HTML_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<\s*(?:script|iframe|object|embed|form)\b").expect("valid forbidden html tag regex")
+});
+static FORBIDDEN_EVENT_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<(?:"[^"]*"|'[^']*'|[^'">])*\bon[a-z]{2,}\s*="#)
+        .expect("valid forbidden event attr regex")
+});
+static FORBIDDEN_JS_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)javascript\s*:").expect("valid forbidden js uri regex")
+});
+
+/// Validates rich draft content against forbidden active payloads (`422`), renders Markdown if requested,
+/// and purifies HTML with an explicit `ammonia` whitelist.
+pub fn compile_markdown_safe_html(
+    body: &str,
+    format: DraftBodyFormat,
+) -> Result<(String, Option<String>), AppError> {
+    if format == DraftBodyFormat::Plain {
+        return Ok((body.to_string(), None));
+    }
+
+    if FORBIDDEN_HTML_TAG_RE.is_match(body)
+        || FORBIDDEN_EVENT_ATTR_RE.is_match(body)
+        || FORBIDDEN_JS_URI_RE.is_match(body)
+    {
+        return Err(AppError::Validation(
+            "forbidden active HTML or javascript: URI rejected in draft body".to_string(),
+        ));
+    }
+
+    let raw_html = match format {
+        DraftBodyFormat::Markdown => {
+            let mut opts = CmarkOptions::empty();
+            opts.insert(CmarkOptions::ENABLE_TABLES);
+            opts.insert(CmarkOptions::ENABLE_STRIKETHROUGH);
+            opts.insert(CmarkOptions::ENABLE_TASKLISTS);
+            let parser = CmarkParser::new_ext(body, opts);
+            let mut rendered = String::new();
+            cmark_html::push_html(&mut rendered, parser);
+            rendered
+        }
+        DraftBodyFormat::Html => body.to_string(),
+        DraftBodyFormat::Plain => unreachable!(),
+    };
+
+    let allowed_tags: HashSet<&'static str> = HashSet::from([
+        "p",
+        "br",
+        "b",
+        "strong",
+        "i",
+        "em",
+        "u",
+        "a",
+        "ul",
+        "ol",
+        "li",
+        "blockquote",
+        "pre",
+        "code",
+        "table",
+        "thead",
+        "tbody",
+        "tr",
+        "th",
+        "td",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+    ]);
+
+    let clean_html = ammonia::Builder::new()
+        .tags(allowed_tags)
+        .add_tag_attributes("a", &["href"])
+        .link_rel(Some("noopener noreferrer"))
+        .clean(&raw_html)
+        .to_string();
+
+    let plain_text = match format {
+        DraftBodyFormat::Markdown => body.to_string(),
+        DraftBodyFormat::Html => {
+            let stripped = strip_html_to_text(&clean_html).trim().to_string();
+            if stripped.is_empty() {
+                "[HTML Draft]".to_string()
+            } else {
+                stripped
+            }
+        }
+        DraftBodyFormat::Plain => unreachable!(),
+    };
+
+    Ok((plain_text, Some(clean_html)))
 }
 
 /// Checks whether any recipient in `to_addrs` or `cc_addrs` is external to the account/thread.
@@ -455,6 +644,19 @@ struct CanonicalSendPayload<'a> {
     body_text: &'a str,
 }
 
+#[derive(Serialize)]
+struct CanonicalSendRichPayload<'a> {
+    account_id: &'a str,
+    thread_pk: Option<i64>,
+    subject: &'a str,
+    to_addrs: Vec<String>,
+    cc_addrs: Vec<String>,
+    body_text: &'a str,
+    body_format: DraftBodyFormat,
+    body_html: Option<&'a str>,
+    attachment_sha256s: Vec<String>,
+}
+
 /// Computes deterministic SHA-256 over canonical send content with sorted `to_addrs` and `cc_addrs`.
 pub fn canonical_send_request_sha256(
     account_id: &str,
@@ -480,6 +682,181 @@ pub fn canonical_send_request_sha256(
     let encoded = serde_json::to_vec(&canonical).expect("canonical send struct always serializes");
     let digest = Sha256::digest(&encoded);
     hex::encode(digest)
+}
+
+/// Computes canonical SHA-256 including `body_format`, `body_html`, and sorted attachment `sha256`s.
+/// Delegates to `canonical_send_request_sha256` for legacy plain drafts with no attachments.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_send_request_sha256_rich(
+    account_id: &str,
+    thread_pk: Option<i64>,
+    subject: &str,
+    to_addrs: &[String],
+    cc_addrs: &[String],
+    body_text: &str,
+    body_format: DraftBodyFormat,
+    body_html: Option<&str>,
+    attachment_sha256s: &[String],
+) -> String {
+    if body_format == DraftBodyFormat::Plain
+        && body_html.is_none()
+        && attachment_sha256s.is_empty()
+    {
+        return canonical_send_request_sha256(
+            account_id,
+            thread_pk,
+            subject,
+            to_addrs,
+            cc_addrs,
+            body_text,
+        );
+    }
+
+    let mut sorted_to: Vec<String> = to_addrs.iter().map(|s| s.trim().to_string()).collect();
+    sorted_to.sort();
+    let mut sorted_cc: Vec<String> = cc_addrs.iter().map(|s| s.trim().to_string()).collect();
+    sorted_cc.sort();
+    let mut sorted_atts: Vec<String> = attachment_sha256s.to_vec();
+    sorted_atts.sort();
+
+    let canonical = CanonicalSendRichPayload {
+        account_id,
+        thread_pk,
+        subject,
+        to_addrs: sorted_to,
+        cc_addrs: sorted_cc,
+        body_text,
+        body_format,
+        body_html,
+        attachment_sha256s: sorted_atts,
+    };
+    let encoded = serde_json::to_vec(&canonical).expect("canonical rich send struct serializes");
+    hex::encode(Sha256::digest(&encoded))
+}
+
+fn encode_rfc2047_word(value: &str) -> String {
+    if value.is_ascii() {
+        value.to_string()
+    } else {
+        format!("=?UTF-8?B?{}?=", BASE64_STD.encode(value.as_bytes()))
+    }
+}
+
+fn wrap_base64_76(bytes: &[u8]) -> String {
+    let raw = BASE64_STD.encode(bytes);
+    let mut out = String::with_capacity(raw.len() + (raw.len() / 76) * 2 + 2);
+    for chunk in raw.as_bytes().chunks(76) {
+        if !out.is_empty() {
+            out.push_str("\r\n");
+        }
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+    }
+    out
+}
+
+/// Builds a standards-compliant RFC-2822 MIME message supporting `plain`, `multipart/alternative`
+/// (plain + sanitized HTML), and `multipart/mixed` with up to 5 attachments (`<= 10 MiB` decoded).
+pub fn build_rich_rfc2822_message(
+    req: &DraftPayload,
+    loaded_attachments: &[(String, String, Vec<u8>)],
+) -> Result<Vec<u8>, AppError> {
+    validate_draft_headers(&req.subject, &req.to_addrs, &req.cc_addrs)?;
+    if let Some(ref reply_id) = req.in_reply_to {
+        if reply_id.contains('\r') || reply_id.contains('\n') || reply_id.contains('\0') {
+            return Err(AppError::Validation(
+                "in_reply_to contains forbidden control characters".to_string(),
+            ));
+        }
+    }
+    if loaded_attachments.len() > MAX_DRAFT_ATTACHMENT_COUNT {
+        return Err(AppError::Validation(format!(
+            "too many attachments: {} exceeds cap {}",
+            loaded_attachments.len(),
+            MAX_DRAFT_ATTACHMENT_COUNT
+        )));
+    }
+    let total_att_bytes: usize = loaded_attachments.iter().map(|(_, _, b)| b.len()).sum();
+    if total_att_bytes > MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES {
+        return Err(AppError::Validation(format!(
+            "total attachment bytes {} exceeds cap {}",
+            total_att_bytes, MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES
+        )));
+    }
+
+    let mut out = String::new();
+    if !req.to_addrs.is_empty() {
+        out.push_str(&format!("To: {}\r\n", req.to_addrs.join(", ")));
+    }
+    if !req.cc_addrs.is_empty() {
+        out.push_str(&format!("Cc: {}\r\n", req.cc_addrs.join(", ")));
+    }
+    out.push_str(&format!("Subject: {}\r\n", encode_rfc2047_word(&req.subject)));
+    if let Some(ref reply_id) = req.in_reply_to {
+        let trimmed = reply_id.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!("In-Reply-To: {trimmed}\r\n"));
+            out.push_str(&format!("References: {trimmed}\r\n"));
+        }
+    }
+    out.push_str("MIME-Version: 1.0\r\n");
+
+    let push_body_part = |buf: &mut String| {
+        if let Some(ref html) = req.body_html {
+            let alt_boundary = format!("eb_alt_{}", uuid::Uuid::new_v4().simple());
+            buf.push_str(&format!(
+                "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+            ));
+            buf.push_str(&format!("--{alt_boundary}\r\n"));
+            buf.push_str("Content-Type: text/plain; charset=\"UTF-8\"\r\n");
+            buf.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            buf.push_str(&wrap_base64_76(req.body_text.as_bytes()));
+            buf.push_str("\r\n");
+            buf.push_str(&format!("--{alt_boundary}\r\n"));
+            buf.push_str("Content-Type: text/html; charset=\"UTF-8\"\r\n");
+            buf.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            buf.push_str(&wrap_base64_76(html.as_bytes()));
+            buf.push_str("\r\n");
+            buf.push_str(&format!("--{alt_boundary}--\r\n"));
+        } else {
+            buf.push_str("Content-Type: text/plain; charset=\"UTF-8\"\r\n");
+            buf.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            buf.push_str(&wrap_base64_76(req.body_text.as_bytes()));
+            buf.push_str("\r\n");
+        }
+    };
+
+    if loaded_attachments.is_empty() {
+        push_body_part(&mut out);
+    } else {
+        let mixed_boundary = format!("eb_mix_{}", uuid::Uuid::new_v4().simple());
+        out.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{mixed_boundary}\"\r\n\r\n"
+        ));
+        out.push_str(&format!("--{mixed_boundary}\r\n"));
+        push_body_part(&mut out);
+
+        for (filename, mime_type, bytes) in loaded_attachments {
+            let safe_name = filename.replace(['"', '\r', '\n', '\0'], "_");
+            let safe_mime = if mime_type.contains('\r') || mime_type.contains('\n') || !mime_type.contains('/') {
+                "application/octet-stream"
+            } else {
+                mime_type.as_str()
+            };
+            out.push_str(&format!("--{mixed_boundary}\r\n"));
+            out.push_str(&format!(
+                "Content-Type: {safe_mime}; name=\"{safe_name}\"\r\n"
+            ));
+            out.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{safe_name}\"\r\n"
+            ));
+            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            out.push_str(&wrap_base64_76(bytes));
+            out.push_str("\r\n");
+        }
+        out.push_str(&format!("--{mixed_boundary}--\r\n"));
+    }
+
+    Ok(out.into_bytes())
 }
 
 #[cfg(test)]

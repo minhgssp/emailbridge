@@ -61,7 +61,7 @@ PROD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("github_pat", re.compile(r"ghp_[0-9A-Za-z]{36}")),
     ("openai_key", re.compile(r"sk-[0-9A-Za-z]{32,}")),
     ("private_key_pem", re.compile(r"-----BEGIN (?:RSA|EC|OPENSSH|DSA|PRIVATE) KEY-----")),
-    ("ai_agent_token", re.compile(r"eb_ai_[0-9a-f]{32,}")),
+    ("ai_agent_token", re.compile(r"eb_ai_(?:(?:int|bg)_)?[0-9a-f]{32,}")),
 ]
 
 ANY_FILE_CREDENTIAL_REGEXES: list[tuple[str, re.Pattern[str]]] = [
@@ -70,7 +70,7 @@ ANY_FILE_CREDENTIAL_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("github_pat", re.compile(r"ghp_[0-9A-Za-z]{36}")),
     ("openai_key", re.compile(r"sk-[0-9A-Za-z]{32,}")),
     ("private_key_pem", re.compile(r"-----BEGIN (?:RSA|EC|OPENSSH|DSA|PRIVATE) KEY-----")),
-    ("ai_agent_token", re.compile(r"eb_ai_[0-9a-f]{32,}")),
+    ("ai_agent_token", re.compile(r"eb_ai_(?:(?:int|bg)_)?[0-9a-f]{32,}")),
 ]
 
 
@@ -203,10 +203,13 @@ class LoopbackGmailState:
             {"id": "Label_VIP", "name": "VIP", "type": "user"},
             {"id": "Label_Finance", "name": "Tài chính", "type": "user"},
         ]
+        self.user_label_seq = 100
+        self.attachment_bytes: dict[str, bytes] = {}
+        self.web_token_map: dict[str, str] = {}
 
 
-def _parse_rfc2822_raw(raw_b64url: str) -> dict[str, Any]:
-    raw_bytes = _b64url_decode(raw_b64url)
+def _parse_rfc2822_raw(raw_b64url: str | bytes, *, is_b64: bool = True) -> dict[str, Any]:
+    raw_bytes = _b64url_decode(raw_b64url.decode("ascii") if isinstance(raw_b64url, bytes) else raw_b64url) if is_b64 else (raw_b64url if isinstance(raw_b64url, bytes) else raw_b64url.encode("utf-8"))
     msg = BytesParser(policy=email_policy.default).parsebytes(raw_bytes)
     headers: list[dict[str, str]] = []
     for name in ("Subject", "To", "Cc", "In-Reply-To"):
@@ -313,6 +316,24 @@ def start_loopback_gmail_server() -> tuple[ThreadingHTTPServer, LoopbackGmailSta
                 self._send_json(200, {"messages": refs})
                 return
 
+            if path == "/gmail/v1/users/me/threads":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q_tok = (qs.get("q") or [""])[0]
+                with state.lock:
+                    tid = state.web_token_map.get(q_tok)
+                    msgs = state.messages_by_email.get(email, [])
+                    if tid is None and msgs:
+                        tid = next((m["threadId"] for m in msgs if m["id"] == q_tok or m["threadId"] == q_tok), None)
+                self._send_json(200, {"threads": [{"id": tid}] if tid else []})
+                return
+
+            if path.startswith("/gmail/v1/users/me/messages/") and "/attachments/" in path:
+                att_id = urllib.parse.unquote(path.rsplit("/attachments/", 1)[-1])
+                with state.lock:
+                    raw_att = state.attachment_bytes.get(att_id, b"MOCK_ATT")
+                self._send_json(200, {"data": _b64url_encode(raw_att)})
+                return
+
             if path.startswith("/gmail/v1/users/me/messages/"):
                 msg_id = urllib.parse.unquote(path[len("/gmail/v1/users/me/messages/") :])
                 with state.lock:
@@ -328,6 +349,27 @@ def start_loopback_gmail_server() -> tuple[ThreadingHTTPServer, LoopbackGmailSta
                 with state.lock:
                     hid = str(state.history_id)
                 self._send_json(200, {"history": [], "historyId": hid})
+                return
+
+            if path.startswith("/upload/gmail/v1/users/me/drafts/"):
+                draft_id = urllib.parse.unquote(path[len("/upload/gmail/v1/users/me/drafts/") :])
+                parsed_payload = _parse_rfc2822_raw(raw_body, is_b64=False)
+                with state.lock:
+                    if draft_id not in state.drafts:
+                        self._send_json(404, {"error": {"code": 404}})
+                        return
+                    state.draft_seq += 1
+                    new_msg_id = f"dmsg_{state.draft_seq}_upd"
+                    rec = {
+                        "id": draft_id,
+                        "message": {
+                            "id": new_msg_id,
+                            "payload": parsed_payload,
+                        },
+                    }
+                    state.drafts[draft_id] = rec
+                    state.draft_updates.append({"draft_id": draft_id, "draft": rec})
+                self._send_json(200, rec)
                 return
 
             if path.startswith("/gmail/v1/users/me/drafts/"):
@@ -429,6 +471,32 @@ def start_loopback_gmail_server() -> tuple[ThreadingHTTPServer, LoopbackGmailSta
                 self._send_json(200, {"id": tid})
                 return
 
+            if path == "/gmail/v1/users/me/labels":
+                body_json = json.loads(raw_body.decode("utf-8"))
+                with state.lock:
+                    state.user_label_seq += 1
+                    lbl = {"id": f"Label_{state.user_label_seq}", "name": body_json["name"], "type": "user"}
+                    state.labels.append(lbl)
+                self._send_json(200, lbl)
+                return
+
+            if path == "/upload/gmail/v1/users/me/drafts":
+                parsed_payload = _parse_rfc2822_raw(raw_body, is_b64=False)
+                with state.lock:
+                    state.draft_seq += 1
+                    draft_id = f"dr_{state.draft_seq}"
+                    draft_msg_id = f"dmsg_{state.draft_seq}_v1"
+                    rec = {
+                        "id": draft_id,
+                        "message": {
+                            "id": draft_msg_id,
+                            "payload": parsed_payload,
+                        },
+                    }
+                    state.drafts[draft_id] = rec
+                self._send_json(200, rec)
+                return
+
             if path == "/gmail/v1/users/me/drafts":
                 body_json = json.loads(raw_body.decode("utf-8"))
                 msg_raw = body_json["message"]["raw"]
@@ -474,6 +542,27 @@ def start_loopback_gmail_server() -> tuple[ThreadingHTTPServer, LoopbackGmailSta
             if email is None:
                 return
 
+            if path.startswith("/upload/gmail/v1/users/me/drafts/"):
+                draft_id = urllib.parse.unquote(path[len("/upload/gmail/v1/users/me/drafts/") :])
+                parsed_payload = _parse_rfc2822_raw(raw_body, is_b64=False)
+                with state.lock:
+                    if draft_id not in state.drafts:
+                        self._send_json(404, {"error": {"code": 404}})
+                        return
+                    state.draft_seq += 1
+                    new_msg_id = f"dmsg_{state.draft_seq}_upd"
+                    rec = {
+                        "id": draft_id,
+                        "message": {
+                            "id": new_msg_id,
+                            "payload": parsed_payload,
+                        },
+                    }
+                    state.drafts[draft_id] = rec
+                    state.draft_updates.append({"draft_id": draft_id, "draft": rec})
+                self._send_json(200, rec)
+                return
+
             if path.startswith("/gmail/v1/users/me/drafts/"):
                 draft_id = urllib.parse.unquote(path[len("/gmail/v1/users/me/drafts/") :])
                 body_json = json.loads(raw_body.decode("utf-8"))
@@ -498,6 +587,27 @@ def start_loopback_gmail_server() -> tuple[ThreadingHTTPServer, LoopbackGmailSta
                 return
 
             self._send_json(404, {"error": f"Unhandled PUT {path}"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            raw_body = self._read_body()
+            email = self._auth_email_or_401()
+            if email is None:
+                return
+            if path.startswith("/gmail/v1/users/me/labels/"):
+                lbl_id = urllib.parse.unquote(path[len("/gmail/v1/users/me/labels/") :])
+                body_json = json.loads(raw_body.decode("utf-8"))
+                with state.lock:
+                    found = next((l for l in state.labels if l["id"] == lbl_id), None)
+                    if found is None:
+                        self._send_json(404, {"error": {"code": 404}})
+                        return
+                    found["name"] = body_json["name"]
+                    resp_obj = dict(found)
+                self._send_json(200, resp_obj)
+                return
+            self._send_json(404, {"error": f"Unhandled PATCH {path}"})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -799,9 +909,12 @@ class EmailBridgeHarness:
         args: list[str],
         *,
         expect_ok: bool = True,
+        env_extra: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["AI_AGENT_TOKEN"] = self.ai_agent_token
+        if env_extra:
+            env.update(env_extra)
         state_dir = str(self.root / "cli_state")
         env["XDG_STATE_HOME"] = state_dir
         env["EMAILBRIDGE_STATE_DIR"] = state_dir
@@ -811,6 +924,10 @@ class EmailBridgeHarness:
         res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
         combined = res.stdout + "\n" + res.stderr
         assert self.ai_agent_token not in combined, "AI_AGENT_TOKEN leaked in CLI output!"
+        for secret_k in ("AI_INTERACTIVE_TOKEN", "AI_BACKGROUND_TOKEN"):
+            val = env.get(secret_k, "")
+            if val:
+                assert val not in combined, f"{secret_k} leaked in CLI output!"
         for secret in FORBIDDEN_CLI_SUBSTRINGS:
             assert secret not in combined, f"Forbidden secret/tag leaked in CLI output: {secret}"
         if expect_ok:
@@ -1394,8 +1511,13 @@ class TestEmailBridgeE2E(unittest.TestCase):
             with gmail_state.lock:
                 self.assertEqual(
                     len(gmail_state.draft_updates),
+                    1,
+                    "PATCH /drafts/:id syncs remote Gmail draft once without sending",
+                )
+                self.assertEqual(
+                    len(gmail_state.sent_drafts),
                     0,
-                    "PATCH /drafts/:id must NOT touch Gmail until approve-send",
+                    "PATCH /drafts/:id must NOT send email until approve-send",
                 )
 
             # Step 6: Screen 2 "Duyệt & Gửi" -> POST /api/v1/drafts/:id/approve-send
@@ -1419,7 +1541,7 @@ class TestEmailBridgeE2E(unittest.TestCase):
             self.assertTrue(send_json["gmail_sent_msg_id"])
 
             with gmail_state.lock:
-                self.assertEqual(len(gmail_state.draft_updates), 1)
+                self.assertEqual(len(gmail_state.draft_updates), 2)
                 self.assertEqual(len(gmail_state.sent_drafts), 1)
 
             conn.request("GET", "/api/v1/drafts?status=sent", headers=ceo_hdrs)
@@ -1459,6 +1581,515 @@ class TestEmailBridgeE2E(unittest.TestCase):
                 page.wait_for_selector("text=Đã gửi thành công")
             finally:
                 browser.close()
+
+    def test_tdd_v43a_e2e_agent_first_workflows(self) -> None:
+        """TDD-V43A: Real binary + 29-cmd CLI E2E across labels, triage batch, resolve-url, attachments, rich drafts, profiles, audit & feedback."""
+        server, gmail_state, gmail_url = start_loopback_gmail_server()
+        now_ms = int(time.time() * 1000)
+        with gmail_state.lock:
+            gmail_state.attachment_bytes["att_e2e_1"] = b"%PDF-1.4\nE2E-PDF\n"
+            gmail_state.web_token_map["FMfcgzE2EToken"] = "thr_e2e_att"
+            gmail_state.messages_by_email["ceo@company.com"].append(
+                {
+                    "id": "msg_e2e_att_3",
+                    "threadId": "thr_e2e_att",
+                    "labelIds": ["INBOX", "UNREAD"],
+                    "snippet": "Hợp đồng mới đính kèm.",
+                    "sizeEstimate": 2048,
+                    "internalDate": str(now_ms - 30_000),
+                    "payload": {
+                        "mimeType": "multipart/mixed",
+                        "headers": [
+                            {"name": "Subject", "value": "Hợp đồng V43A"},
+                            {"name": "From", "value": "Legal <legal@partner.com>"},
+                            {"name": "To", "value": "ceo@company.com, ops@company.com"},
+                            {"name": "Message-ID", "value": "<msg-e2e-att-3@partner.com>"},
+                        ],
+                        "parts": [
+                            {
+                                "mimeType": "text/plain",
+                                "body": {"data": _b64url_encode("Vui lòng xem hợp đồng PDF đính kèm.")},
+                            },
+                            {
+                                "mimeType": "application/pdf",
+                                "filename": "contract_v43a.pdf",
+                                "body": {"attachmentId": "att_e2e_1", "size": 17},
+                            },
+                        ],
+                    },
+                }
+            )
+        try:
+            with tempfile.TemporaryDirectory(prefix="eb_v43a_") as tmp:
+                tmp_path = Path(tmp)
+                harness = EmailBridgeHarness(tmp_path, gmail_base_url=gmail_url)
+                forwarder = UnixToTcpForwarder(harness.socket_path)
+                harness.allowed_origin = forwarder.origin
+                try:
+                    harness.init_vault()
+                    harness.start_serve()
+                    try:
+                        account_id, cookie, csrf = harness.ceo_login_and_complete_oauth(code="code_primary")
+                        harness.run_cli(["sync", "--account", account_id, "--json"])
+
+                        # 1. capabilities
+                        cap = json.loads(harness.run_cli(["capabilities", "--json"]).stdout)
+                        self.assertEqual(cap["phase"], "v4.3b")
+                        self.assertEqual(cap["schema_version"], 5)
+                        self.assertEqual(len(cap["commands"]), 32)
+
+                        # 2. label-create + label-rename + label-list
+                        lbl_c = json.loads(
+                            harness.run_cli(
+                                ["label-create", "--account", account_id, "--name", "E2E_Proj", "--json"]
+                            ).stdout
+                        )
+                        lbl_id = lbl_c["gmail_label_id"]
+                        lbl_r = json.loads(
+                            harness.run_cli(
+                                ["label-rename", "--account", account_id, "--label-id", lbl_id, "--name", "E2E_Proj_V2", "--json"]
+                            ).stdout
+                        )
+                        self.assertEqual(lbl_r["name"], "E2E_Proj_V2")
+
+                        # 3. resolve-url + attachment-list + attachment-get
+                        resolved = json.loads(
+                            harness.run_cli(
+                                [
+                                    "resolve-url",
+                                    "--url",
+                                    "https://mail.google.com/mail/u/0/#inbox/FMfcgzE2EToken",
+                                    "--account",
+                                    account_id,
+                                    "--json",
+                                ]
+                            ).stdout
+                        )
+                        thr_pk = int(resolved["thread"]["thread_pk"])
+                        att_list = json.loads(
+                            harness.run_cli(["attachment-list", "--thread", str(thr_pk), "--json"]).stdout
+                        )
+                        self.assertEqual(att_list["count"], 1)
+                        att_id = int(att_list["attachments"][0]["attachment_id"])
+                        dl_dir = tmp_path / "dl_out"
+                        dl_res = json.loads(
+                            harness.run_cli(
+                                ["attachment-get", "--attachment", str(att_id), "--out-dir", str(dl_dir), "--json"]
+                            ).stdout
+                        )
+                        self.assertTrue(dl_res["untrusted_content"])
+                        self.assertEqual(Path(dl_res["saved_path"]).read_bytes(), b"%PDF-1.4\nE2E-PDF\n")
+
+                        # 4. ai-triage-batch + sender-stats + sender-profile-set
+                        batch_file = tmp_path / "triage_batch.json"
+                        batch_file.write_text(
+                            json.dumps(
+                                [
+                                    {
+                                        "thread_pk": thr_pk,
+                                        "ai_priority": "P0",
+                                        "proposed_action": "none",
+                                        "triage_category": "action",
+                                        "ai_summary": "Cần ký hợp đồng",
+                                        "ai_rationale": "Từ đối tác legal",
+                                        "ai_confidence": 94,
+                                    }
+                                ]
+                            ),
+                            encoding="utf-8",
+                        )
+                        tb = json.loads(harness.run_cli(["ai-triage-batch", "--file", str(batch_file), "--json"]).stdout)
+                        self.assertEqual(tb["updated"], 1)
+
+                        top_s = json.loads(harness.run_cli(["sender-stats", "--account", account_id, "--json"]).stdout)
+                        self.assertTrue(any(s["sender_domain"] == "partner.com" for s in top_s))
+
+                        sp = json.loads(
+                            harness.run_cli(
+                                [
+                                    "sender-profile-set",
+                                    "--account",
+                                    account_id,
+                                    "--match-kind",
+                                    "domain",
+                                    "--match-value",
+                                    "partner.com",
+                                    "--classification",
+                                    "vendor",
+                                    "--notes",
+                                    "Legal team",
+                                    "--json",
+                                ]
+                            ).stdout
+                        )
+                        self.assertEqual(sp["classification"], "vendor")
+
+                        # 5. draft-attach + draft-create (markdown + attach) + draft-update + draft-dismiss
+                        up_src = tmp_path / "quote_note.txt"
+                        up_src.write_text("Signed note bytes", encoding="utf-8")
+                        up_res = json.loads(
+                            harness.run_cli(
+                                ["draft-attach", "--account", account_id, "--file", str(up_src), "--json"]
+                            ).stdout
+                        )
+                        md_file = tmp_path / "draft.md"
+                        md_file.write_text("# Contract\n\nPlease **sign** today.", encoding="utf-8")
+                        dr = json.loads(
+                            harness.run_cli(
+                                [
+                                    "draft-create",
+                                    "--account",
+                                    account_id,
+                                    "--thread",
+                                    str(thr_pk),
+                                    "--subject",
+                                    "Re: Hợp đồng V43A",
+                                    "--body-file",
+                                    str(md_file),
+                                    "--format",
+                                    "markdown",
+                                    "--attach",
+                                    up_res["upload_id"],
+                                    "--json",
+                                ]
+                            ).stdout
+                        )
+                        apr_id = dr["approval_id"]
+                        self.assertIn("<strong>sign</strong>", dr["body_html"] or "")
+                        self.assertEqual(len(dr["attachments"]), 1)
+
+                        upd = json.loads(
+                            harness.run_cli(
+                                ["draft-update", "--approval-id", apr_id, "--subject", "Re: Hợp đồng V43A v2", "--json"]
+                            ).stdout
+                        )
+                        self.assertEqual(upd["subject"], "Re: Hợp đồng V43A v2")
+
+                        dis = json.loads(
+                            harness.run_cli(
+                                ["draft-dismiss", "--approval-id", apr_id, "--note", "Superseded by v3", "--json"]
+                            ).stdout
+                        )
+                        self.assertEqual(dis["dismissed"], 1)
+
+                        # 6. CEO review rejection -> feedback-list + audit-log
+                        conn = http.client.HTTPConnection("127.0.0.1", forwarder.port, timeout=15)
+                        try:
+                            conn.request(
+                                "POST",
+                                f"/api/v1/threads/{thr_pk}/ceo-review",
+                                body=json.dumps({"status": "rejected", "feedback_note": "Cần mức P1 thôi"}).encode("utf-8"),
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Cookie": cookie,
+                                    "Tailscale-User-Login": TAILSCALE_CEO_USER,
+                                    "Origin": forwarder.origin,
+                                    "Sec-Fetch-Site": "same-origin",
+                                    "X-CSRF-Token": csrf,
+                                },
+                            )
+                            r_rev = conn.getresponse()
+                            _ = r_rev.read()
+                            self.assertEqual(r_rev.status, 200)
+                        finally:
+                            conn.close()
+
+                        fb = json.loads(harness.run_cli(["feedback-list", "--json"]).stdout)
+                        self.assertTrue(any("Cần mức P1 thôi" in (item.get("ceo_feedback_note") or "") for item in fb))
+                        self.assertTrue(any("Superseded by v3" in (item.get("ceo_feedback_note") or "") for item in fb))
+
+                        aud = json.loads(harness.run_cli(["audit-log", "--json"]).stdout)
+                        cmds_seen = {row["command"] for row in aud}
+                        self.assertTrue({"ai-triage-batch", "draft-attach", "draft-create", "draft-update", "draft-dismiss", "ceo-review"}.issubset(cmds_seen))
+                    finally:
+                        harness.stop_serve()
+                finally:
+                    forwarder.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tdd_v43b_e2e_dual_token_and_send_policy(self) -> None:
+        """TDD-V43B E2E: rotate-ai-tokens, policy-list, policy-check, 3-route draft-send, sec-digest [AUTO_SENT]."""
+        server, gmail_state, gmail_url = start_loopback_gmail_server()
+        try:
+            with tempfile.TemporaryDirectory(prefix="eb_v43b_") as tmp:
+                tmp_path = Path(tmp)
+                harness = EmailBridgeHarness(tmp_path, gmail_base_url=gmail_url)
+                forwarder = UnixToTcpForwarder(harness.socket_path)
+                harness.allowed_origin = forwarder.origin
+                try:
+                    init_sum = harness.init_vault()
+                    self.assertIn("ai_interactive_token", init_sum)
+                    self.assertIn("ai_background_token", init_sum)
+                    harness.start_serve()
+                    try:
+                        account_id, cookie, csrf = harness.ceo_login_and_complete_oauth(code="code_primary")
+                    finally:
+                        harness.stop_serve()
+
+                    # Rotate both AI tokens offline and confirm OAuth account preservation
+                    rot = subprocess.run(
+                        [
+                            str(harness.bin_path),
+                            "rotate-ai-tokens",
+                            "--key-file",
+                            str(harness.key_file),
+                            "--data-dir",
+                            str(harness.data_dir),
+                            "--role",
+                            "both",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=30,
+                    )
+                    rot_json = json.loads(rot.stdout)
+                    int_tok = str(rot_json["ai_interactive_token"])
+                    bg_tok = str(rot_json["ai_background_token"])
+                    self.assertTrue(int_tok.startswith("eb_ai_int_"))
+                    self.assertTrue(bg_tok.startswith("eb_ai_bg_"))
+                    self.assertEqual(rot_json["accounts_preserved"], 1)
+                    self.assertNotEqual(int_tok, init_sum["ai_interactive_token"])
+                    harness.ai_agent_token = bg_tok
+                    tok_env = {
+                        "AI_INTERACTIVE_TOKEN": int_tok,
+                        "AI_BACKGROUND_TOKEN": bg_tok,
+                        "AI_AGENT_TOKEN": bg_tok,
+                    }
+
+                    harness.start_serve()
+                    try:
+                        # Re-login CEO session after restart (existing OAuth account was preserved across rotate-ai-tokens)
+                        st_log, hdrs_log, body_log = unix_http_request(
+                            harness.socket_path,
+                            "POST",
+                            "/api/v1/auth/session",
+                            headers={
+                                "Origin": forwarder.origin,
+                                "Sec-Fetch-Site": "same-origin",
+                                "Tailscale-User-Login": TAILSCALE_CEO_USER,
+                            },
+                            json_body={"passphrase": CEO_PASSPHRASE},
+                        )
+                        self.assertEqual(st_log, 200)
+                        csrf = json.loads(body_log)["csrf_token"]
+                        cookie = re.search(r"eb_session=([^;\s]+)", hdrs_log.get("Set-Cookie", "")).group(1)
+                        cookie = f"eb_session={cookie}"
+                        ceo_hdrs = {
+                            "Content-Type": "application/json",
+                            "Cookie": cookie,
+                            "Tailscale-User-Login": TAILSCALE_CEO_USER,
+                            "Origin": forwarder.origin,
+                            "Sec-Fetch-Site": "same-origin",
+                            "X-CSRF-Token": csrf,
+                        }
+
+                        def ceo_call(method: str, path: str, body: dict[str, Any]) -> tuple[int, Any]:
+                            conn = http.client.HTTPConnection("127.0.0.1", forwarder.port, timeout=15)
+                            try:
+                                conn.request(method, path, body=json.dumps(body).encode("utf-8"), headers=ceo_hdrs)
+                                resp = conn.getresponse()
+                                raw = resp.read().decode("utf-8")
+                                return resp.status, json.loads(raw) if raw else None
+                            finally:
+                                conn.close()
+
+                        st_wl, wl_rule = ceo_call(
+                            "POST",
+                            "/api/v1/ops/send-policies",
+                            {"account_id": account_id, "rule_kind": "whitelist_domain", "pattern_or_slug": "partner.com"},
+                        )
+                        self.assertEqual(st_wl, 200)
+                        self.assertEqual(wl_rule["max_per_hour"], 30)
+
+                        st_sp, sp_rule = ceo_call(
+                            "POST",
+                            "/api/v1/ops/send-policies",
+                            {
+                                "account_id": account_id,
+                                "rule_kind": "scheduled_profile",
+                                "pattern_or_slug": "weekly-report",
+                                "locked_to": ["ap@partner.com"],
+                            },
+                        )
+                        self.assertEqual(st_sp, 200)
+
+                        st_cc, _ = ceo_call("PUT", "/api/v1/ops/send-policies/chat-confirm", {"enabled": True})
+                        self.assertEqual(st_cc, 200)
+
+                        # 1. policy-list
+                        plist = json.loads(
+                            harness.run_cli(["policy-list", "--account", account_id, "--json"], env_extra=tok_env).stdout
+                        )
+                        self.assertTrue(plist["chat_confirm_enabled"])
+                        self.assertEqual(len(plist["rules"]), 2)
+
+                        body_file = tmp_path / "msg.txt"
+                        body_file.write_text("Hello partner team", encoding="utf-8")
+
+                        # 2. whitelist route via background token
+                        dr_wl = json.loads(
+                            harness.run_cli(
+                                [
+                                    "--token-role",
+                                    "background",
+                                    "draft-create",
+                                    "--account",
+                                    account_id,
+                                    "--to",
+                                    "Alice <alice@partner.com>",
+                                    "--subject",
+                                    "Whitelist Test",
+                                    "--body-file",
+                                    str(body_file),
+                                    "--json",
+                                ],
+                                env_extra=tok_env,
+                            ).stdout
+                        )
+                        chk_wl = json.loads(
+                            harness.run_cli(
+                                ["policy-check", "--approval-id", dr_wl["approval_id"], "--json"],
+                                env_extra=tok_env,
+                            ).stdout
+                        )
+                        self.assertTrue(chk_wl["eligibility"]["whitelist_eligible"])
+                        sent_wl = json.loads(
+                            harness.run_cli(
+                                [
+                                    "--token-role",
+                                    "background",
+                                    "draft-send",
+                                    "--approval-id",
+                                    dr_wl["approval_id"],
+                                    "--route",
+                                    "whitelist",
+                                    "--json",
+                                ],
+                                env_extra=tok_env,
+                            ).stdout
+                        )
+                        self.assertIsNotNone(sent_wl["gmail_sent_msg_id"])
+
+                        # 3. scheduled_profile + duplicate cycle_key blocked (409)
+                        for idx in (1, 2):
+                            dr_sp = json.loads(
+                                harness.run_cli(
+                                    [
+                                        "--token-role",
+                                        "background",
+                                        "draft-create",
+                                        "--account",
+                                        account_id,
+                                        "--to",
+                                        "ap@partner.com",
+                                        "--subject",
+                                        f"Weekly #{idx}",
+                                        "--body-file",
+                                        str(body_file),
+                                        "--json",
+                                    ],
+                                    env_extra=tok_env,
+                                ).stdout
+                            )
+                            res_sp = harness.run_cli(
+                                [
+                                    "--token-role",
+                                    "background",
+                                    "draft-send",
+                                    "--approval-id",
+                                    dr_sp["approval_id"],
+                                    "--route",
+                                    "scheduled_profile",
+                                    "--rule-id",
+                                    sp_rule["rule_id"],
+                                    "--cycle-key",
+                                    "2026-W50",
+                                    "--json",
+                                ],
+                                expect_ok=(idx == 1),
+                                env_extra=tok_env,
+                            )
+                            if idx == 1:
+                                self.assertIsNotNone(json.loads(res_sp.stdout)["gmail_sent_msg_id"])
+                            else:
+                                self.assertNotEqual(res_sp.returncode, 0)
+                                self.assertIn("409", res_sp.stderr)
+
+                        # 4. chat_confirm_standard: background rejected 403, interactive succeeds after >=3s cooldown
+                        dr_cc = json.loads(
+                            harness.run_cli(
+                                [
+                                    "--token-role",
+                                    "interactive",
+                                    "draft-create",
+                                    "--account",
+                                    account_id,
+                                    "--to",
+                                    "guest@external.org",
+                                    "--subject",
+                                    "Chat Confirm E2E",
+                                    "--body-file",
+                                    str(body_file),
+                                    "--json",
+                                ],
+                                env_extra=tok_env,
+                            ).stdout
+                        )
+                        sha = dr_cc["content_sha256"]
+                        res_bg_cc = harness.run_cli(
+                            [
+                                "--token-role",
+                                "background",
+                                "draft-send",
+                                "--approval-id",
+                                dr_cc["approval_id"],
+                                "--route",
+                                "chat_confirm_standard",
+                                "--expected-sha256",
+                                sha,
+                                "--json",
+                            ],
+                            expect_ok=False,
+                            env_extra=tok_env,
+                        )
+                        self.assertNotEqual(res_bg_cc.returncode, 0)
+                        self.assertIn("non_interactive_denied", res_bg_cc.stderr)
+
+                        time.sleep(3.5)
+                        res_int_cc = json.loads(
+                            harness.run_cli(
+                                [
+                                    "--token-role",
+                                    "interactive",
+                                    "draft-send",
+                                    "--approval-id",
+                                    dr_cc["approval_id"],
+                                    "--route",
+                                    "chat_confirm_standard",
+                                    "--expected-sha256",
+                                    sha,
+                                    "--json",
+                                ],
+                                env_extra=tok_env,
+                            ).stdout
+                        )
+                        self.assertIsNotNone(res_int_cc["gmail_sent_msg_id"])
+
+                        # 5. sec-digest surfaces [AUTO_SENT]
+                        digest = json.loads(
+                            harness.run_cli(["sec-digest", "--json"], env_extra=tok_env).stdout
+                        )
+                        self.assertTrue(any("[AUTO_SENT]" in ln for ln in digest["lines"]))
+                    finally:
+                        harness.stop_serve()
+                finally:
+                    forwarder.close()
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_tdd_e06_clippy_and_zero_secret_scan(self) -> None:
         """TDD-E06: cargo clippy --workspace --all-targets -- -D warnings, zero-secret scan, cargo-audit status."""

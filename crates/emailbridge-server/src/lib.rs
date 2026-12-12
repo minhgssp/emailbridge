@@ -2,9 +2,11 @@ pub mod http;
 
 use axum::Router;
 use emailbridge_core::domain::types::KillSwitchMode;
-use emailbridge_core::storage::{DbWriterHandle, StorageReader, VaultFileStore};
+use emailbridge_core::storage::{
+    DbWriterHandle, DraftUploadDiskStore, StorageReader, VaultFileStore,
+};
 use emailbridge_core::sync::{
-    AccountSyncActor, DraftApprovalEngine, MailTransport, OAuthManager,
+    AccountSyncActor, DraftApprovalEngine, MailTransport, OAuthManager, SendPolicyEngine,
 };
 use http::auth_mw::{LoginFailureLimiter, SlidingWindowLimiter};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -23,12 +25,15 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
 pub const AI_DRAFTS_PER_HOUR_LIMIT: usize = 20;
+pub const AI_UPLOADS_PER_HOUR_LIMIT: usize = 30;
+pub const AI_PATCHES_PER_HOUR_LIMIT: usize = 60;
+pub const AI_DOWNLOADS_PER_HOUR_LIMIT: usize = 20;
 pub const AI_DRAFTS_WINDOW_SECS: i64 = 3600;
 const ARGON2_CONCURRENCY: usize = 2;
 
 static FORBIDDEN_LOG_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(authorization|cookie|set-cookie|x-csrf-token|passphrase|code|verifier|token|body_text)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#,
+        r#"(?i)\b(authorization|cookie|set-cookie|x-csrf-token|passphrase|code|verifier|token|body_text|body_html|ceo_feedback_note)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#,
     )
     .expect("valid log redaction kv regex")
 });
@@ -122,12 +127,17 @@ pub struct AppState {
     pub oauth: Arc<OAuthManager>,
     pub sync_actor: Arc<AccountSyncActor>,
     pub draft_engine: Arc<DraftApprovalEngine>,
+    pub send_policy_engine: Arc<SendPolicyEngine>,
     pub kill_switch_cache: Arc<AtomicU8>,
     pub csrf_hmac_key: CsrfKey,
     pub argon2_semaphore: Arc<Semaphore>,
     pub login_limiter: Arc<LoginFailureLimiter>,
     pub bearer_limiter: Arc<LoginFailureLimiter>,
     pub ai_draft_limiter: Arc<SlidingWindowLimiter>,
+    pub ai_upload_limiter: Arc<SlidingWindowLimiter>,
+    pub ai_patch_limiter: Arc<SlidingWindowLimiter>,
+    pub ai_download_limiter: Arc<SlidingWindowLimiter>,
+    pub uploads_store: DraftUploadDiskStore,
     pub backup_dir: PathBuf,
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -173,6 +183,16 @@ impl AppState {
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
         let csrf_hmac_key = CsrfKey::new(vault.csrf_key());
+        let default_uploads_dir = backup_dir.join(".draft_uploads");
+        let uploads_store = DraftUploadDiskStore::new(default_uploads_dir)
+            .expect("create default draft uploads dir");
+        let send_policy_engine = Arc::new(SendPolicyEngine::with_clock(
+            reader.clone(),
+            writer.clone(),
+            draft_engine.clone(),
+            kill_switch_cache.clone(),
+            clock.clone(),
+        ));
         Self {
             reader,
             writer,
@@ -181,6 +201,7 @@ impl AppState {
             oauth,
             sync_actor,
             draft_engine,
+            send_policy_engine,
             kill_switch_cache,
             csrf_hmac_key,
             argon2_semaphore: Arc::new(Semaphore::new(ARGON2_CONCURRENCY)),
@@ -190,9 +211,27 @@ impl AppState {
                 AI_DRAFTS_PER_HOUR_LIMIT,
                 AI_DRAFTS_WINDOW_SECS,
             )),
+            ai_upload_limiter: Arc::new(SlidingWindowLimiter::new(
+                AI_UPLOADS_PER_HOUR_LIMIT,
+                AI_DRAFTS_WINDOW_SECS,
+            )),
+            ai_patch_limiter: Arc::new(SlidingWindowLimiter::new(
+                AI_PATCHES_PER_HOUR_LIMIT,
+                AI_DRAFTS_WINDOW_SECS,
+            )),
+            ai_download_limiter: Arc::new(SlidingWindowLimiter::new(
+                AI_DOWNLOADS_PER_HOUR_LIMIT,
+                AI_DRAFTS_WINDOW_SECS,
+            )),
+            uploads_store,
             backup_dir,
             clock,
         }
+    }
+
+    pub fn with_uploads_store(mut self, store: DraftUploadDiskStore) -> Self {
+        self.uploads_store = store;
+        self
     }
 
     pub fn kill_switch(&self) -> KillSwitchMode {

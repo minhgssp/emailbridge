@@ -3,21 +3,25 @@ import {
   AccountSummaryDto,
   AiPriority,
   ApiError,
+  CeoReviewStatus,
   KillSwitchMode,
   ProposedAction,
   ThreadDetailRes,
   ThreadSummaryDto,
   TriageAction,
+  TriageCategory,
   TriageItem,
   VaultStatsRes,
   api,
 } from '../api';
+import { Lang, t } from '../i18n';
 
 interface BulkInboxTableProps {
   accounts: AccountSummaryDto[];
   killSwitchMode: KillSwitchMode;
   onKillSwitchChange: (mode: KillSwitchMode) => Promise<void>;
   onAccountsRefresh: () => Promise<void>;
+  lang?: Lang;
 }
 
 const PRIORITIES: AiPriority[] = ['P0', 'P1', 'P2', 'P3'];
@@ -98,13 +102,21 @@ export function BulkInboxTable({
   killSwitchMode,
   onKillSwitchChange,
   onAccountsRefresh,
+  lang = 'vi',
 }: BulkInboxTableProps) {
+  const tr = t(lang);
   const [accountId, setAccountId] = useState<string>('all');
   const [searchInput, setSearchInput] = useState<string>('');
   const [queryText, setQueryText] = useState<string>('');
   const [aiPriority, setAiPriority] = useState<AiPriority | ''>('');
   const [proposedAction, setProposedAction] = useState<ProposedAction | ''>('');
   const [notePrefix, setNotePrefix] = useState<string>('');
+  const [triageCategory, setTriageCategory] = useState<TriageCategory | ''>('');
+  const [senderDomain, setSenderDomain] = useState<string>('');
+  const [reviewStatus, setReviewStatus] = useState<CeoReviewStatus | ''>('');
+  const [needsTriageOnly, setNeedsTriageOnly] = useState<boolean>(false);
+  const [showFullFilter, setShowFullFilter] = useState<boolean>(false);
+  const [reviewNote, setReviewNote] = useState<string>('');
 
   const [threads, setThreads] = useState<ThreadSummaryDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -143,6 +155,10 @@ export function BulkInboxTable({
           ai_priority: aiPriority || undefined,
           proposed_action: proposedAction || undefined,
           note_prefix: notePrefix || undefined,
+          triage_category: triageCategory || undefined,
+          sender_domain: senderDomain.trim() || undefined,
+          ceo_review_status: reviewStatus || undefined,
+          needs_triage: needsTriageOnly || undefined,
           cursor,
           limit: 50,
         });
@@ -180,7 +196,17 @@ export function BulkInboxTable({
         }
       }
     },
-    [accountId, queryText, aiPriority, proposedAction, notePrefix],
+    [
+      accountId,
+      queryText,
+      aiPriority,
+      proposedAction,
+      notePrefix,
+      triageCategory,
+      senderDomain,
+      reviewStatus,
+      needsTriageOnly,
+    ],
   );
 
   const activeGroupKey = useMemo<GroupPresetKey | null>(() => {
@@ -350,6 +376,47 @@ export function BulkInboxTable({
     }
   };
 
+  const handleCeoReview = async (threadPk: number, status: CeoReviewStatus, customNote?: string) => {
+    if (writeBlocked) {
+      setStatusMsg({
+        kind: 'warn',
+        text: `KILL_SWITCH đang ở ${killSwitchMode} — không thể đánh dấu duyệt.`,
+      });
+      return;
+    }
+    setBusyAction(`review:${threadPk}`);
+    try {
+      await api.ceoReviewThread(threadPk, status, customNote ?? reviewNote);
+      setThreads((prev) =>
+        prev.map((row) =>
+          row.thread_pk === threadPk
+            ? { ...row, ceo_review_status: status, ceo_feedback_note: customNote ?? reviewNote }
+            : row,
+        ),
+      );
+      if (previewDetail && previewDetail.thread.thread_pk === threadPk) {
+        setPreviewDetail({
+          ...previewDetail,
+          thread: {
+            ...previewDetail.thread,
+            ceo_review_status: status,
+            ceo_feedback_note: customNote ?? reviewNote,
+          },
+        });
+      }
+      setReviewNote('');
+      setStatusMsg({
+        kind: 'ok',
+        text: `Đã cập nhật review #${threadPk}: ${status}.`,
+      });
+    } catch (err) {
+      const msg = err instanceof ApiError ? `[${err.status}] ${err.message}` : String(err);
+      setStatusMsg({ kind: 'error', text: `Lỗi CEO review: ${msg}` });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const openPreview = async (threadPk: number) => {
     setPreviewLoading(true);
     setStatusMsg(null);
@@ -394,7 +461,7 @@ export function BulkInboxTable({
                 · Gmail gốc: <strong>{formatBytes(stats.totals.synced_raw_size_bytes)}</strong>
               </span>
               <span>
-                · SQLite Vault: <strong>{formatBytes(stats.storage.total_sqlite_bytes)}</strong> (DB{' '}
+                · SQLite Acer: <strong>{formatBytes(stats.storage.total_sqlite_bytes)}</strong> (DB{' '}
                 {formatBytes(stats.storage.db_file_bytes)})
               </span>
             </div>
@@ -496,61 +563,14 @@ export function BulkInboxTable({
       </div>
 
       <div class="card toolbar">
-        <form class="filter-group" onSubmit={handleSearchSubmit}>
-          <select
-            class="select"
-            aria-label="Lọc theo tài khoản"
-            value={accountId}
-            onChange={(e) => setAccountId((e.target as HTMLSelectElement).value)}
+        <div class="action-group">
+          <button
+            type="button"
+            class={`btn btn-sm ${showFullFilter ? 'btn-primary' : ''}`}
+            aria-expanded={showFullFilter}
+            onClick={() => setShowFullFilter((prev) => !prev)}
           >
-            <option value="all">Tất cả hòm thư ({accounts.length})</option>
-            {accounts.map((acc) => (
-              <option key={acc.account_id} value={acc.account_id}>
-                {acc.email} [{acc.sync_status}]
-              </option>
-            ))}
-          </select>
-
-          <input
-            type="search"
-            class="input"
-            placeholder="Tìm FTS5 (tiếng Việt / mã đơn)..."
-            value={searchInput}
-            onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
-          />
-
-          <select
-            class="select"
-            aria-label="Lọc mức ưu tiên AI"
-            value={aiPriority}
-            onChange={(e) =>
-              setAiPriority((e.target as HTMLSelectElement).value as AiPriority | '')
-            }
-          >
-            <option value="">Mọi Priority</option>
-            {PRIORITIES.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-
-          <select
-            class="select"
-            aria-label="Lọc đề xuất AI"
-            value={proposedAction}
-            onChange={(e) =>
-              setProposedAction((e.target as HTMLSelectElement).value as ProposedAction | '')
-            }
-          >
-            <option value="">Mọi Đề xuất</option>
-            <option value="archive">Đề xuất: archive</option>
-            <option value="trash">Đề xuất: trash</option>
-            <option value="none">Không đề xuất (none)</option>
-          </select>
-
-          <button type="submit" class="btn btn-primary" disabled={loading}>
-            Lọc
+            {showFullFilter ? tr.fullInboxToggleHide : tr.fullInboxToggleShow}
           </button>
           {notePrefix && (
             <button
@@ -562,10 +582,18 @@ export function BulkInboxTable({
               Nhóm: {notePrefix} ✕
             </button>
           )}
-          {(queryText || aiPriority || proposedAction || notePrefix || accountId !== 'all') && (
+          {(queryText ||
+            aiPriority ||
+            proposedAction ||
+            notePrefix ||
+            triageCategory ||
+            senderDomain ||
+            reviewStatus ||
+            needsTriageOnly ||
+            accountId !== 'all') && (
             <button
               type="button"
-              class="btn"
+              class="btn btn-sm"
               onClick={() => {
                 setAccountId('all');
                 setSearchInput('');
@@ -573,12 +601,16 @@ export function BulkInboxTable({
                 setAiPriority('');
                 setProposedAction('');
                 setNotePrefix('');
+                setTriageCategory('');
+                setSenderDomain('');
+                setReviewStatus('');
+                setNeedsTriageOnly(false);
               }}
             >
               Xóa lọc
             </button>
           )}
-        </form>
+        </div>
 
         <div class="action-group">
           <button
@@ -607,6 +639,114 @@ export function BulkInboxTable({
             </select>
           </label>
         </div>
+
+        {showFullFilter && (
+          <form class="filter-group" style="width:100%; padding-top:8px; border-top:1px solid var(--border);" onSubmit={handleSearchSubmit}>
+            <select
+              class="select"
+              aria-label="Lọc theo tài khoản"
+              value={accountId}
+              onChange={(e) => setAccountId((e.target as HTMLSelectElement).value)}
+            >
+              <option value="all">Tất cả hòm thư ({accounts.length})</option>
+              {accounts.map((acc) => (
+                <option key={acc.account_id} value={acc.account_id}>
+                  {acc.email} [{acc.sync_status}]
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="search"
+              class="input"
+              placeholder="Tìm FTS5 (tiếng Việt / mã đơn)..."
+              value={searchInput}
+              onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
+            />
+
+            <select
+              class="select"
+              aria-label="Lọc mức ưu tiên AI"
+              value={aiPriority}
+              onChange={(e) =>
+                setAiPriority((e.target as HTMLSelectElement).value as AiPriority | '')
+              }
+            >
+              <option value="">Mọi Priority</option>
+              {PRIORITIES.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+
+            <select
+              class="select"
+              aria-label="Lọc đề xuất AI"
+              value={proposedAction}
+              onChange={(e) =>
+                setProposedAction((e.target as HTMLSelectElement).value as ProposedAction | '')
+              }
+            >
+              <option value="">Mọi Đề xuất</option>
+              <option value="archive">Đề xuất: archive</option>
+              <option value="trash">Đề xuất: trash</option>
+              <option value="none">Không đề xuất (none)</option>
+            </select>
+
+            <select
+              class="select"
+              aria-label="Lọc triage_category"
+              value={triageCategory}
+              onChange={(e) =>
+                setTriageCategory((e.target as HTMLSelectElement).value as TriageCategory | '')
+              }
+            >
+              <option value="">Mọi Category</option>
+              <option value="action">action</option>
+              <option value="knowledge">knowledge</option>
+              <option value="newsletter">newsletter</option>
+              <option value="archive">archive</option>
+              <option value="trash">trash</option>
+              <option value="other">other</option>
+            </select>
+
+            <select
+              class="select"
+              aria-label="Lọc trạng thái CEO review"
+              value={reviewStatus}
+              onChange={(e) =>
+                setReviewStatus((e.target as HTMLSelectElement).value as CeoReviewStatus | '')
+              }
+            >
+              <option value="">Mọi CEO Review</option>
+              <option value="unreviewed">unreviewed</option>
+              <option value="approved">approved</option>
+              <option value="rejected">rejected</option>
+            </select>
+
+            <input
+              type="text"
+              class="input"
+              placeholder="Miền gửi (domain)..."
+              value={senderDomain}
+              onInput={(e) => setSenderDomain((e.target as HTMLInputElement).value)}
+            />
+
+            <label style="font-size:12px; display:flex; align-items:center; gap:4px;">
+              <input
+                type="checkbox"
+                checked={needsTriageOnly}
+                onChange={(e) => setNeedsTriageOnly((e.target as HTMLInputElement).checked)}
+              />
+              <span>Chưa AI triage</span>
+            </label>
+
+            <button type="submit" class="btn btn-primary" disabled={loading}>
+              Lọc
+            </button>
+          </form>
+        )}
       </div>
 
       <div class="card toolbar">
@@ -743,16 +883,46 @@ export function BulkInboxTable({
                                 {t.ai_priority}
                               </span>
                             )}
+                            {t.triage_category && (
+                              <span class="badge badge-category">{t.triage_category}</span>
+                            )}
                             <span class={`badge badge-${t.proposed_action}`}>
                               {t.proposed_action}
                             </span>
+                            {t.ai_confidence != null && (
+                              <span class="badge badge-none">{t.ai_confidence}%</span>
+                            )}
                           </div>
+                          {t.ceo_review_status && t.ceo_review_status !== 'unreviewed' && (
+                            <div style="margin-top:4px;">
+                              <span
+                                class={`badge ${
+                                  t.ceo_review_status === 'approved' ? 'badge-ks-normal' : 'badge-p0'
+                                }`}
+                              >
+                                CEO: {t.ceo_review_status}
+                              </span>
+                            </div>
+                          )}
                         </td>
                         <td>
                           <div class="row-subject">{t.subject || '(Không tiêu đề)'}</div>
-                          <div class="row-snippet">{t.snippet}</div>
-                          {t.ai_triage_note && (
+                          {t.ai_summary ? (
+                            <div class="row-note">
+                              <strong>AI:</strong> {t.ai_summary}
+                              {t.ai_rationale ? ` — ${t.ai_rationale}` : ''}
+                            </div>
+                          ) : (
+                            <div class="row-snippet">{t.snippet}</div>
+                          )}
+                          {t.ai_triage_note && !t.ai_summary && (
                             <div class="row-note">AI: {t.ai_triage_note}</div>
+                          )}
+                          {t.last_sender_email && (
+                            <div class="muted" style="font-size:11px; margin-top:2px;">
+                              {t.last_sender_email}
+                              {t.action_due_at ? ` · Hạn: ${formatEpoch(t.action_due_at)}` : ''}
+                            </div>
                           )}
                           {t.labels.length > 0 && (
                             <div>
@@ -772,6 +942,24 @@ export function BulkInboxTable({
                               onClick={() => void openPreview(t.thread_pk)}
                             >
                               Xem nhanh
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={writeBlocked || busyAction !== null}
+                              title={tr.approveTriage}
+                              onClick={() => void handleCeoReview(t.thread_pk, 'approved', '')}
+                            >
+                              ✓
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-danger"
+                              disabled={writeBlocked || busyAction !== null}
+                              title={tr.rejectTriage}
+                              onClick={() => void handleCeoReview(t.thread_pk, 'rejected', '')}
+                            >
+                              ✕
                             </button>
                             <a
                               class="btn btn-sm btn-primary"
@@ -839,6 +1027,46 @@ export function BulkInboxTable({
                       </button>
                     </div>
                   </div>
+
+                  {previewDetail.thread.ai_summary && (
+                    <div class="ai-rationale-box">
+                      <div>
+                        <strong>{previewDetail.thread.triage_category || 'triage'}:</strong>{' '}
+                        {previewDetail.thread.ai_summary}
+                      </div>
+                      {previewDetail.thread.ai_rationale && (
+                        <div class="muted" style="font-size:12px; margin-top:4px;">
+                          {previewDetail.thread.ai_rationale}
+                        </div>
+                      )}
+                      <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
+                        <input
+                          type="text"
+                          class="input"
+                          style="flex:1; min-width:160px;"
+                          placeholder={tr.feedbackPlaceholder}
+                          value={reviewNote}
+                          onInput={(e) => setReviewNote((e.target as HTMLInputElement).value)}
+                        />
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-primary"
+                          disabled={writeBlocked || busyAction !== null}
+                          onClick={() => void handleCeoReview(previewDetail.thread.thread_pk, 'approved')}
+                        >
+                          {tr.approveTriage}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-danger"
+                          disabled={writeBlocked || busyAction !== null}
+                          onClick={() => void handleCeoReview(previewDetail.thread.thread_pk, 'rejected')}
+                        >
+                          {tr.rejectTriage}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {previewDetail.attachments.length > 0 && (
                     <div style="margin-bottom:12px;">

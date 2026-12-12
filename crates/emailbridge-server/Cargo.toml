@@ -2,9 +2,6 @@
 name = "emailbridge-server"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-repository.workspace = true
-description.workspace = true
 
 [lib]
 name = "emailbridge_server"
@@ -17,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 emailbridge-core = { path = "../emailbridge-core" }
 tokio = { workspace = true }
-axum = "0.7.9"
+axum = { version = "0.7.9", features = ["multipart"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2", "service"] }
 tower = { version = "0.5", features = ["util"] }

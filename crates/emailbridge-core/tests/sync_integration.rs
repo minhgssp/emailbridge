@@ -2,14 +2,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use emailbridge_core::domain::mime_text::{canonical_send_request_sha256, METADATA_FALLBACK_NOTICE};
 use emailbridge_core::domain::types::{
-    AppError, ApprovalError, ApproveSendReq, DraftFinalContent, DraftStatus, FieldKey,
-    IdempotencyAcquireReq, KillSwitchMode, NewDraftApproval, NewPendingOp, OAuthCompleteReq,
-    OAuthMode, OAuthStartReq, PendingOpKind, PendingOpStatus, ReconcileCheckpoint, SyncStatus,
-    TransportError,
+    AppError, ApprovalError, ApproveSendReq, AttachmentMetaInput, CreateDraftReq, DraftBodyFormat,
+    DraftFinalContent, DraftKind, DraftStatus, FieldKey, IdempotencyAcquireReq, KillSwitchMode,
+    NewDraftApproval, NewPendingOp, OAuthCompleteReq, OAuthMode, OAuthStartReq, ParsedTextMessage,
+    PendingOpKind, PendingOpStatus, ReconcileCheckpoint, SyncChanges, SyncStatus, TransportError,
 };
 use emailbridge_core::storage::{
-    spawn_single_writer, DbWriteCommand, DbWriterHandle, OAuthTokenBundle, StorageReader,
-    VaultData, VaultFileStore,
+    spawn_single_writer, DbWriteCommand, DbWriterHandle, DraftUploadDiskStore, OAuthTokenBundle,
+    StorageReader, VaultData, VaultFileStore,
 };
 use emailbridge_core::sync::{
     AccountSyncActor, DraftApprovalEngine, GmailHttp2Config, GmailHttp2Transport, MailTransport,
@@ -244,13 +244,14 @@ fn setup_env(accounts: Vec<(&str, OAuthTokenBundle)>) -> TestEnv {
 
     let vault_data = VaultData {
         tailscale_allowlist: vec!["ceo@tailscale".to_string()],
-        allowed_origin: "https://mail-host:7840".to_string(),
+        allowed_origin: "https://acer:7840".to_string(),
         trusted_internal_emails: vec!["trusted@company.com".to_string()],
         ai_agent_token_sha256: "deadbeef".to_string(),
         ceo_passphrase_argon2: "$argon2id$v=19$m=19456,t=2,p=1$salt$hash".to_string(),
         google_client_id: "test-client-id".to_string(),
         google_client_secret: "test-client-secret".to_string(),
         accounts: map,
+        ..Default::default()
     };
 
     let vault = Arc::new(VaultFileStore::init_new(&vault_path, [0x42u8; 32], vault_data).unwrap());
@@ -1620,6 +1621,12 @@ async fn tdd_i08_draft_approval_idempotency_race_and_synced_externally() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Ready".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: now,
@@ -1641,6 +1648,12 @@ async fn tdd_i08_draft_approval_idempotency_race_and_synced_externally() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Old".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: now,
@@ -1722,6 +1735,10 @@ async fn tdd_i08_draft_approval_idempotency_race_and_synced_externally() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             }
         ),
@@ -1733,6 +1750,10 @@ async fn tdd_i08_draft_approval_idempotency_race_and_synced_externally() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             }
         )
@@ -1754,6 +1775,10 @@ async fn tdd_i08_draft_approval_idempotency_race_and_synced_externally() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
         )
@@ -1812,6 +1837,12 @@ async fn tdd_i09_ceo_edit_external_confirm_422_and_update_crash_sha_recovery() {
                 to_addrs: vec!["finance@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Initial body".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: now,
@@ -1891,6 +1922,10 @@ async fn tdd_i09_ceo_edit_external_confirm_422_and_update_crash_sha_recovery() {
                 to_addrs: None,
                 cc_addrs: Some(vec!["outsider@gmail.com".to_string()]),
                 body_text: Some("Edited body".to_string()),
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
         )
@@ -1912,6 +1947,10 @@ async fn tdd_i09_ceo_edit_external_confirm_422_and_update_crash_sha_recovery() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: true,
             },
         )
@@ -1933,6 +1972,10 @@ async fn tdd_i09_ceo_edit_external_confirm_422_and_update_crash_sha_recovery() {
                 to_addrs: None,
                 cc_addrs: Some(vec!["outsider@gmail.com".to_string()]),
                 body_text: Some("Edited body".to_string()),
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: true,
             },
         )
@@ -1956,6 +1999,10 @@ async fn tdd_i09_ceo_edit_external_confirm_422_and_update_crash_sha_recovery() {
                 to_addrs: None,
                 cc_addrs: Some(vec!["outsider@gmail.com".to_string()]),
                 body_text: Some("Edited body".to_string()),
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: true,
             },
         )
@@ -2012,6 +2059,12 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Body A".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: now,
@@ -2033,6 +2086,12 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Body B".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: now,
@@ -2129,6 +2188,10 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
         )
@@ -2149,6 +2212,10 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Body A".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                content_sha256: String::new(),
                 has_external_recipient: false,
             },
             reply,
@@ -2168,6 +2235,10 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
         )
@@ -2191,6 +2262,10 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
         )
@@ -2211,6 +2286,10 @@ async fn tdd_i10_send_429_and_503_probe_404_vs_still_unsent_vs_network_down() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
         )
@@ -2267,6 +2346,12 @@ async fn tdd_i11_idempotency_600s_dedup_and_601s_expiry() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Same body".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: t0,
@@ -2288,6 +2373,12 @@ async fn tdd_i11_idempotency_600s_dedup_and_601s_expiry() {
                 to_addrs: vec!["ops@company.com".to_string()],
                 cc_addrs: vec![],
                 body_text: "Same body".to_string(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".to_string(),
                 now_epoch: t0,
@@ -2347,6 +2438,10 @@ async fn tdd_i11_idempotency_600s_dedup_and_601s_expiry() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
             t0,
@@ -2364,6 +2459,10 @@ async fn tdd_i11_idempotency_600s_dedup_and_601s_expiry() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
             t0 + 599,
@@ -2383,6 +2482,10 @@ async fn tdd_i11_idempotency_600s_dedup_and_601s_expiry() {
                 to_addrs: None,
                 cc_addrs: None,
                 body_text: None,
+                body_format: None,
+                attachment_upload_ids: None,
+                bcc: None,
+                bcc_addrs: None,
                 confirm_external_recipient: false,
             },
             t0 + 601,
@@ -2449,6 +2552,12 @@ async fn tdd_i12_reconcile_stuck_approvals_boot_none_timer_600_and_gc() {
                     to_addrs: vec!["ops@company.com".to_string()],
                     cc_addrs: vec![],
                     body_text: body.to_string(),
+                    body_format: DraftBodyFormat::Plain,
+                    body_html: None,
+                    attachments: vec![],
+                    draft_kind: DraftKind::NewOrReply,
+                    source_message_pk: None,
+                    content_sha256: String::new(),
                     has_external_recipient: false,
                     created_by: "ai_agent".to_string(),
                     now_epoch: now - age,
@@ -2716,7 +2825,7 @@ async fn tdd_i13_gmail_403_rate_limit_backoff_partial_commit_and_resume() {
                                 serde_json::json!({
                                     "error": {
                                         "code": 403,
-                                        "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:123456789012'.",
+                                        "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:450838904583'.",
                                         "errors": [{ "domain": "usageLimits", "reason": "rateLimitExceeded" }],
                                         "status": "PERMISSION_DENIED",
                                         "details": [{
@@ -3101,6 +3210,268 @@ async fn tdd_i14_long_reconcile_multi_hour_token_refresh_and_remote_profile() {
     assert_eq!(acc.remote_messages_total, Some(300));
     assert_eq!(acc.remote_threads_total, Some(250));
     assert!(!acc.has_reconcile_checkpoint);
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn tdd_v43a_05_reply_all_normalization_and_forward_attachments() {
+    let now = 1_800_005_000i64;
+    let env = setup_env(vec![(
+        "acc-1",
+        OAuthTokenBundle {
+            access_token: "tok-1".to_string(),
+            refresh_token: "ref-1".to_string(),
+            expires_at: now + 3600,
+            oauth_mode: OAuthMode::WorkspaceInternal,
+        },
+    )]);
+
+    env.writer
+        .call(|reply| DbWriteCommand::UpsertAccountAuth {
+            account_id: "acc-1".into(),
+            email: "hoang.minh@gmail.com".into(),
+            vault_ref: "acc-1".into(),
+            oauth_mode: OAuthMode::WorkspaceInternal,
+            token_issued_at: now,
+            sync_status: SyncStatus::Active,
+            reply,
+        })
+        .await
+        .unwrap();
+
+    env.writer
+        .call(|reply| DbWriteCommand::ApplySyncDelta {
+            account_id: "acc-1".into(),
+            new_history_id: "50".into(),
+            changes: SyncChanges {
+                upsert_messages: vec![
+                    ParsedTextMessage {
+                        gmail_msg_id: "msg-ra-1".into(),
+                        gmail_thread_id: "thr-ra".into(),
+                        rfc_message_id: Some("<ra-1@partner.com>".into()),
+                        subject: "Contract".into(),
+                        snippet: "Contract discussion".into(),
+                        from_addr: "Partner <partner@vendor.com>".into(),
+                        reply_to_addr: None,
+                        to_addrs: vec![
+                            "Hoang Minh <hoangminh+work@googlemail.com>".into(),
+                            "ops@partner.org".into(),
+                        ],
+                        cc_addrs: vec![
+                            "hoang.minh@gmail.com".into(),
+                            "legal@vendor.com".into(),
+                        ],
+                        sent_at: now - 200,
+                        latest_text: "Please reply all".into(),
+                        quoted_text: String::new(),
+                        raw_size_bytes: 512,
+                        label_ids: vec!["INBOX".into()],
+                        attachments: vec![AttachmentMetaInput {
+                            gmail_att_id: "att-fwd-1".into(),
+                            filename: "contract.pdf".into(),
+                            mime_type: "application/pdf".into(),
+                            size_bytes: 16,
+                            is_inline: false,
+                        }],
+                    },
+                    ParsedTextMessage {
+                        gmail_msg_id: "msg-self-only".into(),
+                        gmail_thread_id: "thr-self".into(),
+                        rfc_message_id: Some("<self@gmail.com>".into()),
+                        subject: "Self Note".into(),
+                        snippet: "Note".into(),
+                        from_addr: "hoang.minh+notes@googlemail.com".into(),
+                        reply_to_addr: None,
+                        to_addrs: vec!["hoangminh@gmail.com".into()],
+                        cc_addrs: vec![],
+                        sent_at: now - 100,
+                        latest_text: "Only me".into(),
+                        quoted_text: String::new(),
+                        raw_size_bytes: 128,
+                        label_ids: vec!["INBOX".into()],
+                        attachments: vec![],
+                    },
+                ],
+                deleted_msg_ids: vec![],
+                label_deltas: vec![],
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+
+    let threads = env.reader.list_threads(&Default::default()).unwrap();
+    let thr_ra = threads
+        .items
+        .iter()
+        .find(|t| t.gmail_thread_id == "thr-ra")
+        .unwrap()
+        .thread_pk;
+    let thr_self = threads
+        .items
+        .iter()
+        .find(|t| t.gmail_thread_id == "thr-self")
+        .unwrap()
+        .thread_pk;
+    let det_ra = env.reader.get_thread_detail(thr_ra).unwrap();
+    let msg_ra_pk = det_ra.messages[0].message_pk;
+    let att_ra_id = det_ra.attachments[0].attachment_id;
+    let msg_self_pk = env.reader.get_thread_detail(thr_self).unwrap().messages[0].message_pk;
+
+    let upload_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let up_cap = upload_paths.clone();
+
+    let (base_url, srv_handle) = spawn_loopback_server(move |req| {
+        let up_cap = up_cap.clone();
+        async move {
+            if req.path.contains("/attachments/att-fwd-1") {
+                return HttpResponse::json(
+                    200,
+                    serde_json::json!({ "data": URL_SAFE_NO_PAD.encode(b"CONTRACT_PDF_DATA") }),
+                );
+            }
+            if req.method == "POST" && req.path.contains("/drafts") {
+                up_cap.lock().unwrap().push(format!(
+                    "{}?uploadType={}",
+                    req.path,
+                    req.query.get("uploadType").cloned().unwrap_or_default()
+                ));
+                return HttpResponse::json(
+                    200,
+                    serde_json::json!({ "id": "gd-v43a", "message": { "id": "gdm-v43a" } }),
+                );
+            }
+            HttpResponse::json(404, serde_json::json!({}))
+        }
+    })
+    .await;
+
+    let transport = Arc::new(GmailHttp2Transport::with_base_url(&base_url).unwrap());
+    let oauth = Arc::new(
+        OAuthManager::with_clock(
+            OAuthConfig::default(),
+            env.vault.clone(),
+            env.writer.clone(),
+            Arc::new(move || now),
+        )
+        .unwrap(),
+    );
+    let uploads_store = DraftUploadDiskStore::new(env._dir.path().join(".draft_uploads")).unwrap();
+    let engine = DraftApprovalEngine::with_clock(
+        transport,
+        oauth,
+        env.reader.clone(),
+        env.writer.clone(),
+        env.vault.clone(),
+        env.kill_switch_cache.clone(),
+        Arc::new(move || now),
+    )
+    .with_uploads_store(uploads_store);
+
+    // 1. Reply-all strips Gmail dots + `+tag` + `googlemail.com` alias for self.
+    let ra_dto = engine
+        .create_draft(
+            CreateDraftReq {
+                account_id: "acc-1".into(),
+                thread_pk: Some(thr_ra),
+                subject: "Re: Contract".into(),
+                to_addrs: vec![],
+                cc_addrs: None,
+                body_text: "Confirmed".into(),
+                body_format: DraftBodyFormat::Plain,
+                attachment_upload_ids: vec![],
+                draft_kind: DraftKind::ReplyAll,
+                source_message_pk: Some(msg_ra_pk),
+                forward_attachment_ids: vec![],
+                bcc: None,
+                bcc_addrs: None,
+            },
+            "ai_agent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(ra_dto.to_addrs, vec!["Partner <partner@vendor.com>", "ops@partner.org"]);
+    assert_eq!(ra_dto.cc_addrs, vec!["legal@vendor.com"]);
+
+    // 2. Self-only reply_all yields empty recipients -> 422 Validation.
+    let err_self = engine
+        .create_draft(
+            CreateDraftReq {
+                account_id: "acc-1".into(),
+                thread_pk: Some(thr_self),
+                subject: "Re: Self Note".into(),
+                to_addrs: vec![],
+                cc_addrs: None,
+                body_text: "Loop".into(),
+                body_format: DraftBodyFormat::Plain,
+                attachment_upload_ids: vec![],
+                draft_kind: DraftKind::ReplyAll,
+                source_message_pk: Some(msg_self_pk),
+                forward_attachment_ids: vec![],
+                bcc: None,
+                bcc_addrs: None,
+            },
+            "ai_agent",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_self.http_status_code(), 422);
+
+    // 3. Forward attachment ownership mismatch (att_ra_id does not belong to msg_self_pk) -> 422.
+    let err_bad_att = engine
+        .create_draft(
+            CreateDraftReq {
+                account_id: "acc-1".into(),
+                thread_pk: None,
+                subject: "Fwd: Steal".into(),
+                to_addrs: vec!["x@y.com".into()],
+                cc_addrs: None,
+                body_text: "Nope".into(),
+                body_format: DraftBodyFormat::Plain,
+                attachment_upload_ids: vec![],
+                draft_kind: DraftKind::Forward,
+                source_message_pk: Some(msg_self_pk),
+                forward_attachment_ids: vec![att_ra_id],
+                bcc: None,
+                bcc_addrs: None,
+            },
+            "ai_agent",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_bad_att.http_status_code(), 422);
+
+    // 4. Valid forward fetches attachment bytes and uploads via `/upload/gmail/v1/users/me/drafts?uploadType=media`.
+    let fwd_dto = engine
+        .create_draft(
+            CreateDraftReq {
+                account_id: "acc-1".into(),
+                thread_pk: None,
+                subject: "Fwd: Contract".into(),
+                to_addrs: vec!["auditor@partner.com".into()],
+                cc_addrs: None,
+                body_text: "**Attached** contract.".into(),
+                body_format: DraftBodyFormat::Markdown,
+                attachment_upload_ids: vec![],
+                draft_kind: DraftKind::Forward,
+                source_message_pk: Some(msg_ra_pk),
+                forward_attachment_ids: vec![att_ra_id],
+                bcc: None,
+                bcc_addrs: None,
+            },
+            "ai_agent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(fwd_dto.attachments.len(), 1);
+    assert_eq!(fwd_dto.attachments[0].filename, "contract.pdf");
+    assert!(fwd_dto.body_html.as_deref().unwrap().contains("<strong>Attached</strong>"));
+    assert!(upload_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p == "/upload/gmail/v1/users/me/drafts?uploadType=media"));
 
     srv_handle.abort();
 }

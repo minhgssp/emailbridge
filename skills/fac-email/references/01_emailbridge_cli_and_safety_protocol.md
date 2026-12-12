@@ -1,35 +1,33 @@
-# Giao Thức CLI `EmailBridge` và Xử Lý Lỗi An Toàn
+# EmailBridge `v4.3.0` CLI Protocol & Safety Guardrails
 
-## 1. Quy Chuẩn Giao Vận và Cấu Hình Đầu Vào
+## 1. Transport & Environment Resolution
 
-- **Biến môi trường hỗ trợ (nạp `os.environ` trước tiên; tùy chọn dự phòng từ tệp `~/.gemini/config/.mcp.env`):**
-  1. `AI_AGENT_TOKEN`: khóa Bearer xác thực vai trò AI (`0` lưu vào repo hay log).
-  2. `EMAILBRIDGE_URL`: địa chỉ HTTPS Tailscale Serve của máy chủ (`https://<your-tailscale-host>.ts.net:7840`).
-  3. `EMAILBRIDGE_SOCKET`: đường dẫn Unix domain socket khi chạy trực tiếp trên máy chủ Linux.
-- **Thứ tự ưu tiên giao vận:** `--socket` > `--base-url` > `EMAILBRIDGE_URL` > `EMAILBRIDGE_SOCKET` > `/run/emailbridge/http.sock` (nếu hệ điều hành hỗ trợ `AF_UNIX` và tệp tồn tại).
-- **Bảo vệ TLS:** Mọi URL không phải loopback (`127.0.0.1`, `localhost`, `::1`) bắt buộc dùng `https://`. Lệnh HTTP gửi qua `http.client` tiêu chuẩn để miễn nhiễm biến proxy môi trường.
+- **Environment variables (`os.environ` first, fallback `~/.gemini/config/.mcp.env`):**
+  1. `AI_INTERACTIVE_TOKEN`: High-privilege Bearer token for interactive chat (`--token-role interactive`), required for `chat_confirm_standard`.
+  2. `AI_BACKGROUND_TOKEN` / `AI_AGENT_TOKEN`: Fail-closed background token (`--token-role background`), blocked (`403 non_interactive_denied`) on `chat_confirm_standard`.
+  3. `EMAILBRIDGE_URL`: Tailscale Serve HTTPS endpoint (`https://<your-tailscale-host>.ts.net:7840`).
+  4. `EMAILBRIDGE_SOCKET`: AF_UNIX socket path on local Linux hosts (default `/run/emailbridge/http.sock`).
+  5. `EMAILBRIDGE_OUTPUT`: Set `json` to default stdout formatting to JSON.
+- **Transport Precedence:** `--socket` > `--base-url` > `EMAILBRIDGE_URL` > `EMAILBRIDGE_SOCKET` > `/run/emailbridge/http.sock`.
+- **TLS Enforcement:** Plain `http://` is permitted only on loopback (`127.0.0.1`, `localhost`, `::1`); remote hosts require `https://`.
 
-## 2. Bảng Mã Lỗi HTTP và Phản Ứng 3 Phần
+## 2. 32 CLI Subcommands & 3-Route SendPolicy
 
-| Mã HTTP | Ý nghĩa hệ thống | Hành động của AI |
-| :--- | :--- | :--- |
-| `401` | Sai hoặc thiếu `AI_AGENT_TOKEN` | Dừng ngay, kiểm tra `.mcp.env` trên máy trạm (không in giá trị token), báo CEO cấp lại nếu cần. |
-| `403` | Hành vi vượt quyền AI (như gửi thư, xóa, OAuth, kill-switch) | Không thử lại bằng biến thể khác; chuyển yêu cầu sang bảng duyệt Web của CEO. |
-| `409` | Chạm giới hạn trạng thái hoặc trùng `idempotency_key` | Tải lại danh sách từ server bằng `search` / `triage` trước khi quyết định tiếp. |
-| `422` | Thiếu dữ liệu đầu vào hợp lệ hoặc chưa cấu hình `GOOGLE_CLIENT_ID` | Kiểm tra tham số hoặc báo CEO bổ sung cấu hình. |
-| `423` | `KILL_SWITCH` đang ở chế độ `read_only` hoặc `full_freeze` | Dừng toàn bộ lệnh ghi (`Vàng`), giữ chế độ đọc (`Xanh`), đẩy cảnh báo 3 phần lên bản tin tổng hợp `sec-digest`. |
-| `429` | Chạm trần tốc độ `20` nháp/giờ của AI | Xếp hàng chờ sang lượt sau, báo số nháp đã tạo để CEO xử lý bớt trong hàng đợi. |
+- **Account/Sync/Search (12):** `capabilities`, `doctor`, `accounts`, `stats`, `sec-digest`, `sync`, `search` (`>= 1` filter), `triage` (`limit <= 3`), `thread-read`, `resolve-url`, `attachment-list`, `attachment-get`.
+- **Profiles/Labels/Triage (9):** `sender-stats`, `sender-profile-list`, `sender-profile-set`, `ai-triage`, `ai-triage-batch` (`1..50`), `label-list`, `label-create`, `label-rename`, `label`.
+- **Drafts, Audit & Policy Send (11):** `draft-list`, `draft-get`, `draft-attach`, `draft-create`, `draft-update`, `draft-dismiss`, `audit-log`, `feedback-list`, `policy-list`, `policy-check`, `draft-send`.
+- **SendPolicy Routes:**
+  - `scheduled_profile`: Strict RFC 5322 recipient set equality against CEO `locked_to` + unique `(rule_id, cycle_key)` dedup lock across `in_flight`/`sent`/`uncertain`.
+  - `whitelist`: Every `To`/`CC` recipient must strictly parse (no display-name spoof) and match an enabled `whitelist_email` or exact `whitelist_domain` rule (`30/h` default cap).
+  - `chat_confirm_standard`: Requires `AI_INTERACTIVE_TOKEN`, CEO Web toggle ON, `>= 3s` edit cooldown, exact `expected_content_sha256`, and `5/h` cap.
 
-## 3. Chốt Ngắt Mạch `MAX_FIX_ROUNDS = 3` và Chống Nháp Trùng
+## 3. HTTP Error Mapping & Circuit Breaker (`MAX_FIX_ROUNDS = 3`)
 
-- Mỗi lỗi liên tiếp trên cùng lệnh ghi vào `retry_guard.json` đặt tại `<telemetry_office>/reports/` (hoặc thư mục trạng thái người dùng `$XDG_STATE_HOME/fac_email` với quyền `0700` trên POSIX).
-- Khi đạt `3` lỗi liên tiếp, CLI trả lỗi `retry_circuit_breaker` với hướng dẫn `3` phần bên trong JSON `stderr`.
-- Chỉ được mở lại sau khi CEO khắc phục nguyên nhân gốc và cung cấp mã phê duyệt hợp lệ (`--reset-retry-guard --approval-ref <CEO-*|APPROVAL-*|DEC-*|PROP-YYMMDD-NN>`).
-- Lệnh `draft-create` tính băm `sha256` trên `(account_id, thread_pk, subject, to_addrs, cc_addrs, body_text)` để ngăn tạo trùng nháp do chạy lặp.
-- Lệnh `stats` đọc `GET /api/v1/ops/stats`; khi truyền `--refresh` gọi `POST /api/v1/ops/stats/refresh` (tối đa `4` luồng, cooldown `60s`, timeout `15s`, hỗ trợ `--dry-run`) kèm bộ kiểm cảnh báo im lặng `_apply_silent_failure_guard`.
-- Lệnh `search` bắt buộc truyền ít nhất 1 bộ lọc (`--query`, `--account`, `--label`, `--priority`, `--proposed`, `--note-prefix`, hoặc `--since`).
-
-## 4. Quy Trình Đọc Sạch `SecretScrubber`
-
-- Chỉ đọc tối đa `3` luồng mỗi lượt qua `fac_email_cli.py triage --limit 3 --json`.
-- Văn bản `latest_text` trả về đã qua `SecretScrubber` lọc OTP, mã khóa và trích dẫn thừa; AI không được yêu cầu tải tệp đính kèm nhị phân hay mã HTML thô.
+| Status | Meaning | Required Agent Action |
+| :---: | :--- | :--- |
+| `401` | Invalid or missing Bearer token | Stop immediately; inspect `.mcp.env` (never print token values). |
+| `403` | Hard-locked role / `policy_requires_ceo_web` / `non_interactive_denied` | Do not retry; hand over to CEO Web Cockpit approval queue. |
+| `409` | State conflict (`synced_externally`, `cycle_key` dup, cooldown, or `sha256` mismatch) | Reload latest server state via `draft-get` / `policy-check` before retrying. |
+| `422` | Invalid payload (`Bcc` present, Markdown XSS, invalid RFC 5322 header) | Fix inputs locally; `422` never increments the retry circuit breaker. |
+| `423` | `KILL_SWITCH` (`read_only` or `full_freeze`) | Halt blocked writes and surface alert in `sec-digest`. |
+| `429` | Per-route or global hourly cap reached (`30/h` global, `5/h` chat_confirm, `20/h` drafts) | Defer send to next window and summarize backlog to CEO. |

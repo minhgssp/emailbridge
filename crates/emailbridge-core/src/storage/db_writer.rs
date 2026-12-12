@@ -1,10 +1,14 @@
+use crate::domain::mime_text::extract_email_and_domain;
 use crate::domain::normalize;
 use crate::domain::types::{
-    AiPriority, AppError, DraftApprovalDto, DraftFinalContent, DraftStatus, GcStats,
-    IdempotencyAcquireReq, KillSwitchMode, NewDraftApproval, NewPendingOp, OAuthMode,
+    AiPriority, AppError, BatchAiTriageItem, CeoReviewStatus, CreateSendPolicyRuleReq,
+    DraftApprovalDto, DraftAttachmentRef, DraftBodyFormat, DraftFinalContent, DraftKind,
+    DraftStatus, DraftUploadDto, GcStats, IdempotencyAcquireReq, KillSwitchMode, LabelDto,
+    NewAgentActionLog, NewDraftApproval, NewPendingOp, NewPolicyAuditAttempt, OAuthMode,
     ParsedTextMessage, PatchDraftReq, PendingOpKind, PendingOpStatus, PkceStateRecord,
-    ProposedAction, ReconcileCheckpoint, RemoteLabel, StorageError, SyncChanges, SyncStatus,
-    TriageAction, TriageItem,
+    PolicyAuditStatus, ProposedAction, ReconcileCheckpoint, RemoteLabel, SendPolicyRoute,
+    SendPolicyRuleDto, SendPolicyRuleKind, SenderProfileDto, StorageError, SyncChanges, SyncStatus,
+    TriageAction, TriageCategory, TriageItem, UpdateSendPolicyRuleReq, UpsertSenderProfileReq,
 };
 use crate::storage::current_epoch_secs;
 use crate::storage::migrations::run_migrations;
@@ -87,7 +91,73 @@ pub enum DbWriteCommand {
         ai_priority: Option<AiPriority>,
         proposed_action: ProposedAction,
         ai_triage_note: Option<String>,
+        triage_category: Option<TriageCategory>,
+        ai_summary: Option<String>,
+        ai_rationale: Option<String>,
+        ai_confidence: Option<i64>,
+        action_due_at: Option<i64>,
         reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    UpsertAiTriageBatch {
+        items: Vec<BatchAiTriageItem>,
+        actor_role: String,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<usize, AppError>>,
+    },
+    SetThreadCeoReview {
+        thread_pk: i64,
+        status: CeoReviewStatus,
+        feedback_note: Option<String>,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    UpsertSenderProfile {
+        req: UpsertSenderProfileReq,
+        updated_by: String,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<SenderProfileDto, AppError>>,
+    },
+    AppendAgentActionLog {
+        entry: NewAgentActionLog,
+        reply: oneshot::Sender<Result<i64, AppError>>,
+    },
+    RegisterDraftUpload {
+        upload: DraftUploadDto,
+        reply: oneshot::Sender<Result<DraftUploadDto, AppError>>,
+    },
+    DetachTerminalDraftUploads {
+        approval_id: String,
+        reply: oneshot::Sender<Result<usize, AppError>>,
+    },
+    SweepOrphanDraftUploads {
+        older_than_epoch: i64,
+        reply: oneshot::Sender<Result<Vec<String>, AppError>>,
+    },
+    UpsertUserLabel {
+        account_id: String,
+        label: RemoteLabel,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    RenameUserLabelLocal {
+        account_id: String,
+        gmail_label_id: String,
+        new_name: String,
+        reply: oneshot::Sender<Result<LabelDto, AppError>>,
+    },
+    UpdateDraftFull {
+        approval_id: String,
+        new_gmail_draft_msg_id: String,
+        subject: String,
+        to_addrs: Vec<String>,
+        cc_addrs: Vec<String>,
+        body_text: String,
+        body_format: DraftBodyFormat,
+        body_html: Option<String>,
+        attachments: Vec<DraftAttachmentRef>,
+        content_sha256: String,
+        has_external_recipient: bool,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<DraftApprovalDto, AppError>>,
     },
     BatchApplyTriage {
         items: Vec<TriageItem>,
@@ -116,7 +186,12 @@ pub enum DbWriteCommand {
     },
     BatchDismissDrafts {
         approval_ids: Vec<String>,
+        ceo_feedback_note: Option<String>,
         reply: oneshot::Sender<Result<usize, AppError>>,
+    },
+    MarkDraftSyncedExternally {
+        approval_id: String,
+        reply: oneshot::Sender<Result<(), AppError>>,
     },
     AcquireSendIdempotency {
         req: IdempotencyAcquireReq,
@@ -164,6 +239,39 @@ pub enum DbWriteCommand {
         mode: KillSwitchMode,
         reply: oneshot::Sender<Result<(), AppError>>,
     },
+    CreateSendPolicyRule {
+        req: CreateSendPolicyRuleReq,
+        created_by_ceo: String,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<SendPolicyRuleDto, AppError>>,
+    },
+    UpdateSendPolicyRule {
+        rule_id: String,
+        req: UpdateSendPolicyRuleReq,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<SendPolicyRuleDto, AppError>>,
+    },
+    DeleteSendPolicyRule {
+        rule_id: String,
+        reply: oneshot::Sender<Result<bool, AppError>>,
+    },
+    SetChatConfirmEnabled {
+        enabled: bool,
+        now_epoch: i64,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    InsertPolicyAuditAttempt {
+        attempt: NewPolicyAuditAttempt,
+        reply: oneshot::Sender<Result<i64, AppError>>,
+    },
+    FinalizePolicyAuditStatus {
+        audit_id: i64,
+        approval_id: String,
+        status: PolicyAuditStatus,
+        gmail_sent_msg_id: Option<String>,
+        draft_route: Option<SendPolicyRoute>,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
     RunMaintenanceGc {
         now_epoch: i64,
         reply: oneshot::Sender<Result<GcStats, AppError>>,
@@ -183,7 +291,23 @@ impl DbWriteCommand {
                 | DbWriteCommand::BatchApplyTriage { .. }
                 | DbWriteCommand::PatchDraftApproval { .. }
                 | DbWriteCommand::BatchDismissDrafts { .. }
+                | DbWriteCommand::MarkDraftSyncedExternally { .. }
                 | DbWriteCommand::UpdateAccountRemoteProfile { .. }
+                | DbWriteCommand::UpsertAiTriageBatch { .. }
+                | DbWriteCommand::SetThreadCeoReview { .. }
+                | DbWriteCommand::UpsertSenderProfile { .. }
+                | DbWriteCommand::AppendAgentActionLog { .. }
+                | DbWriteCommand::RegisterDraftUpload { .. }
+                | DbWriteCommand::DetachTerminalDraftUploads { .. }
+                | DbWriteCommand::UpsertUserLabel { .. }
+                | DbWriteCommand::RenameUserLabelLocal { .. }
+                | DbWriteCommand::UpdateDraftFull { .. }
+                | DbWriteCommand::CreateSendPolicyRule { .. }
+                | DbWriteCommand::UpdateSendPolicyRule { .. }
+                | DbWriteCommand::DeleteSendPolicyRule { .. }
+                | DbWriteCommand::SetChatConfirmEnabled { .. }
+                | DbWriteCommand::InsertPolicyAuditAttempt { .. }
+                | DbWriteCommand::FinalizePolicyAuditStatus { .. }
                 | DbWriteCommand::UpsertSession { .. }
                 | DbWriteCommand::TouchSession { .. }
                 | DbWriteCommand::RevokeSession { .. }
@@ -437,6 +561,11 @@ fn dispatch_command(conn: &mut Connection, wal_path: &Path, cmd: DbWriteCommand)
             ai_priority,
             proposed_action,
             ai_triage_note,
+            triage_category,
+            ai_summary,
+            ai_rationale,
+            ai_confidence,
+            action_due_at,
             reply,
         } => {
             let res = exec_update_thread_ai_note(
@@ -445,6 +574,113 @@ fn dispatch_command(conn: &mut Connection, wal_path: &Path, cmd: DbWriteCommand)
                 ai_priority,
                 proposed_action,
                 ai_triage_note.as_deref(),
+                triage_category,
+                ai_summary.as_deref(),
+                ai_rationale.as_deref(),
+                ai_confidence,
+                action_due_at,
+            );
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::UpsertAiTriageBatch {
+            items,
+            actor_role,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_upsert_ai_triage_batch(conn, &items, &actor_role, now_epoch);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::SetThreadCeoReview {
+            thread_pk,
+            status,
+            feedback_note,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_set_thread_ceo_review(
+                conn,
+                thread_pk,
+                status,
+                feedback_note.as_deref(),
+                now_epoch,
+            );
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::UpsertSenderProfile {
+            req,
+            updated_by,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_upsert_sender_profile(conn, &req, &updated_by, now_epoch);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::AppendAgentActionLog { entry, reply } => {
+            let res = exec_append_agent_action_log(conn, &entry);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::RegisterDraftUpload { upload, reply } => {
+            let res = exec_register_draft_upload(conn, &upload);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::DetachTerminalDraftUploads { approval_id, reply } => {
+            let res = exec_detach_terminal_draft_uploads(conn, &approval_id);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::SweepOrphanDraftUploads {
+            older_than_epoch,
+            reply,
+        } => {
+            let res = exec_sweep_orphan_draft_uploads(conn, older_than_epoch);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::UpsertUserLabel {
+            account_id,
+            label,
+            reply,
+        } => {
+            let res = exec_upsert_account_labels(conn, &account_id, &[label]);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::RenameUserLabelLocal {
+            account_id,
+            gmail_label_id,
+            new_name,
+            reply,
+        } => {
+            let res = exec_rename_user_label(conn, &account_id, &gmail_label_id, &new_name);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::UpdateDraftFull {
+            approval_id,
+            new_gmail_draft_msg_id,
+            subject,
+            to_addrs,
+            cc_addrs,
+            body_text,
+            body_format,
+            body_html,
+            attachments,
+            content_sha256,
+            has_external_recipient,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_update_draft_full(
+                conn,
+                &approval_id,
+                &new_gmail_draft_msg_id,
+                &subject,
+                &to_addrs,
+                &cc_addrs,
+                &body_text,
+                body_format,
+                body_html.as_deref(),
+                &attachments,
+                &content_sha256,
+                has_external_recipient,
+                now_epoch,
             );
             let _ = reply.send(res);
         }
@@ -481,9 +717,15 @@ fn dispatch_command(conn: &mut Connection, wal_path: &Path, cmd: DbWriteCommand)
         }
         DbWriteCommand::BatchDismissDrafts {
             approval_ids,
+            ceo_feedback_note,
             reply,
         } => {
-            let res = exec_batch_dismiss_drafts(conn, &approval_ids);
+            let res =
+                exec_batch_dismiss_drafts(conn, &approval_ids, ceo_feedback_note.as_deref());
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::MarkDraftSyncedExternally { approval_id, reply } => {
+            let res = exec_mark_draft_synced_externally(conn, &approval_id);
             let _ = reply.send(res);
         }
         DbWriteCommand::AcquireSendIdempotency { req, reply } => {
@@ -572,6 +814,58 @@ fn dispatch_command(conn: &mut Connection, wal_path: &Path, cmd: DbWriteCommand)
         }
         DbWriteCommand::SetKillSwitch { mode, reply } => {
             let res = exec_set_kill_switch(conn, mode);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::CreateSendPolicyRule {
+            req,
+            created_by_ceo,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_create_send_policy_rule(conn, &req, &created_by_ceo, now_epoch);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::UpdateSendPolicyRule {
+            rule_id,
+            req,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_update_send_policy_rule(conn, &rule_id, &req, now_epoch);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::DeleteSendPolicyRule { rule_id, reply } => {
+            let res = exec_delete_send_policy_rule(conn, &rule_id);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::SetChatConfirmEnabled {
+            enabled,
+            now_epoch,
+            reply,
+        } => {
+            let res = exec_set_chat_confirm_enabled(conn, enabled, now_epoch);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::InsertPolicyAuditAttempt { attempt, reply } => {
+            let res = exec_insert_policy_audit_attempt(conn, &attempt);
+            let _ = reply.send(res);
+        }
+        DbWriteCommand::FinalizePolicyAuditStatus {
+            audit_id,
+            approval_id,
+            status,
+            gmail_sent_msg_id,
+            draft_route,
+            reply,
+        } => {
+            let res = exec_finalize_policy_audit_status(
+                conn,
+                audit_id,
+                &approval_id,
+                status,
+                gmail_sent_msg_id.as_deref(),
+                draft_route,
+            );
             let _ = reply.send(res);
         }
         DbWriteCommand::RunMaintenanceGc { now_epoch, reply } => {
@@ -700,6 +994,8 @@ fn upsert_parsed_message(
     account_id: &str,
     msg: &ParsedTextMessage,
 ) -> Result<i64, AppError> {
+    let (sender_email, sender_domain) = extract_email_and_domain(&msg.from_addr);
+
     // 1. Ensure thread row exists and update summary metadata.
     let existing_thread: Option<(i64, i64, String)> = tx
         .query_row(
@@ -722,8 +1018,17 @@ fn upsert_parsed_message(
             };
             if msg.sent_at >= prev_ts {
                 tx.execute(
-                    "UPDATE threads SET subject = ?1, snippet = ?2, last_message_at = ?3 WHERE thread_pk = ?4",
-                    params![new_subject, msg.snippet, msg.sent_at, pk],
+                    "UPDATE threads SET subject = ?1, snippet = ?2, last_message_at = ?3,
+                                         last_sender_email = ?4, last_sender_domain = ?5
+                     WHERE thread_pk = ?6",
+                    params![
+                        new_subject,
+                        msg.snippet,
+                        msg.sent_at,
+                        sender_email,
+                        sender_domain,
+                        pk
+                    ],
                 )
                 .map_err(|e| map_sqlite_err("update thread summary", e))?;
             } else if prev_subject.is_empty() && !msg.subject.is_empty() {
@@ -737,9 +1042,19 @@ fn upsert_parsed_message(
         }
         None => {
             tx.execute(
-                "INSERT INTO threads (account_id, gmail_thread_id, subject, snippet, last_message_at, message_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                params![account_id, msg.gmail_thread_id, msg.subject, msg.snippet, msg.sent_at],
+                "INSERT INTO threads (
+                    account_id, gmail_thread_id, subject, snippet, last_message_at,
+                    message_count, last_sender_email, last_sender_domain
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+                params![
+                    account_id,
+                    msg.gmail_thread_id,
+                    msg.subject,
+                    msg.snippet,
+                    msg.sent_at,
+                    sender_email,
+                    sender_domain
+                ],
             )
             .map_err(|e| map_sqlite_err("insert thread", e))?;
             tx.last_insert_rowid()
@@ -788,23 +1103,27 @@ fn upsert_parsed_message(
                     subject = ?3,
                     subject_norm = ?4,
                     from_addr = ?5,
-                    reply_to_addr = ?6,
-                    to_addrs_json = ?7,
-                    cc_addrs_json = ?8,
-                    sent_at = ?9,
-                    latest_text = ?10,
-                    latest_text_norm = ?11,
-                    quoted_text = ?12,
-                    raw_size_bytes = ?13,
-                    text_size_bytes = ?14,
+                    sender_email = ?6,
+                    sender_domain = ?7,
+                    reply_to_addr = ?8,
+                    to_addrs_json = ?9,
+                    cc_addrs_json = ?10,
+                    sent_at = ?11,
+                    latest_text = ?12,
+                    latest_text_norm = ?13,
+                    quoted_text = ?14,
+                    raw_size_bytes = ?15,
+                    text_size_bytes = ?16,
                     deleted_remotely_at = NULL
-                 WHERE message_pk = ?15",
+                 WHERE message_pk = ?17",
                 params![
                     thread_pk,
                     msg.rfc_message_id,
                     msg.subject,
                     subject_norm,
                     msg.from_addr,
+                    sender_email,
+                    sender_domain,
                     msg.reply_to_addr,
                     to_addrs_json,
                     cc_addrs_json,
@@ -832,10 +1151,10 @@ fn upsert_parsed_message(
             tx.execute(
                 "INSERT INTO messages (
                     thread_pk, account_id, gmail_msg_id, rfc_message_id,
-                    subject, subject_norm, from_addr, reply_to_addr,
+                    subject, subject_norm, from_addr, sender_email, sender_domain, reply_to_addr,
                     to_addrs_json, cc_addrs_json, sent_at,
                     latest_text, latest_text_norm, quoted_text, raw_size_bytes, text_size_bytes
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     thread_pk,
                     account_id,
@@ -844,6 +1163,8 @@ fn upsert_parsed_message(
                     msg.subject,
                     subject_norm,
                     msg.from_addr,
+                    sender_email,
+                    sender_domain,
                     msg.reply_to_addr,
                     to_addrs_json,
                     cc_addrs_json,
@@ -1451,25 +1772,54 @@ fn exec_consume_pkce_state(
     Ok(Some(parsed))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_update_thread_ai_note(
     conn: &mut Connection,
     thread_pk: i64,
     ai_priority: Option<AiPriority>,
     proposed_action: ProposedAction,
     ai_triage_note: Option<&str>,
+    triage_category: Option<TriageCategory>,
+    ai_summary: Option<&str>,
+    ai_rationale: Option<&str>,
+    ai_confidence: Option<i64>,
+    action_due_at: Option<i64>,
 ) -> Result<(), AppError> {
+    if let Some(conf) = ai_confidence {
+        if !(0..=100).contains(&conf) {
+            return Err(AppError::Validation(
+                "ai_confidence must be between 0 and 100".to_string(),
+            ));
+        }
+    }
     let now = current_epoch_secs();
     let prio_str = ai_priority.map(|p| p.as_str().to_string());
+    let cat_str = triage_category.map(|c| c.as_str().to_string());
     let rows = conn
         .execute(
             "UPDATE threads
-             SET ai_priority = ?1, proposed_action = ?2, ai_triage_note = ?3, ai_triaged_at = ?4
-             WHERE thread_pk = ?5",
+             SET ai_priority = ?1,
+                 proposed_action = ?2,
+                 ai_triage_note = ?3,
+                 ai_triaged_at = ?4,
+                 ai_triaged_msg_at = last_message_at,
+                 triage_category = COALESCE(?5, triage_category),
+                 ai_summary = COALESCE(?6, ai_summary),
+                 ai_rationale = COALESCE(?7, ai_rationale),
+                 ai_confidence = COALESCE(?8, ai_confidence),
+                 action_due_at = COALESCE(?9, action_due_at),
+                 ceo_review_status = 'unreviewed'
+             WHERE thread_pk = ?10",
             params![
                 prio_str,
                 proposed_action.as_str(),
                 ai_triage_note,
                 now,
+                cat_str,
+                ai_summary,
+                ai_rationale,
+                ai_confidence,
+                action_due_at,
                 thread_pk
             ],
         )
@@ -1480,6 +1830,372 @@ fn exec_update_thread_ai_note(
         ))));
     }
     Ok(())
+}
+
+fn exec_upsert_ai_triage_batch(
+    conn: &mut Connection,
+    items: &[BatchAiTriageItem],
+    actor_role: &str,
+    now_epoch: i64,
+) -> Result<usize, AppError> {
+    if items.is_empty() || items.len() > 50 {
+        return Err(AppError::Validation(
+            "ai-triage-batch requires 1..=50 items".to_string(),
+        ));
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin upsert_ai_triage_batch", e))?;
+    let mut updated_count = 0usize;
+    for item in items {
+        if let Some(conf) = item.ai_confidence {
+            if !(0..=100).contains(&conf) {
+                return Err(AppError::Validation(
+                    "ai_confidence must be between 0 and 100".to_string(),
+                ));
+            }
+        }
+        let account_id: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM threads WHERE thread_pk = ?1",
+                params![item.thread_pk],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err("lookup thread for batch triage", e))?;
+        let Some(account_id) = account_id else {
+            return Err(AppError::Storage(StorageError::NotFound(format!(
+                "thread {}",
+                item.thread_pk
+            ))));
+        };
+
+        let prio_str = item.ai_priority.map(|p| p.as_str().to_string());
+        let cat_str = item.triage_category.map(|c| c.as_str().to_string());
+        updated_count += tx
+            .execute(
+                "UPDATE threads
+                 SET ai_priority = ?1,
+                     proposed_action = ?2,
+                     ai_triage_note = COALESCE(?3, ai_triage_note),
+                     ai_triaged_at = ?4,
+                     ai_triaged_msg_at = last_message_at,
+                     triage_category = COALESCE(?5, triage_category),
+                     ai_summary = COALESCE(?6, ai_summary),
+                     ai_rationale = COALESCE(?7, ai_rationale),
+                     ai_confidence = COALESCE(?8, ai_confidence),
+                     action_due_at = COALESCE(?9, action_due_at),
+                     ceo_review_status = 'unreviewed'
+                 WHERE thread_pk = ?10",
+                params![
+                    prio_str,
+                    item.proposed_action.as_str(),
+                    item.ai_triage_note,
+                    now_epoch,
+                    cat_str,
+                    item.ai_summary,
+                    item.ai_rationale,
+                    item.ai_confidence,
+                    item.action_due_at,
+                    item.thread_pk
+                ],
+            )
+            .map_err(|e| map_sqlite_err("update thread in batch triage", e))?;
+
+        let summary = item
+            .ai_summary
+            .as_deref()
+            .or(item.ai_triage_note.as_deref())
+            .unwrap_or("ai triage updated");
+        let rationale = item.ai_rationale.as_deref().unwrap_or("");
+        let diff_json = serde_json::json!({
+            "ai_priority": prio_str,
+            "proposed_action": item.proposed_action.as_str(),
+            "triage_category": cat_str,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO agent_action_log (
+                actor_role, command, account_id, target_type, target_id,
+                summary, rationale, diff_json, status, created_at
+             ) VALUES (?1, 'ai-triage-batch', ?2, 'thread', ?3, ?4, ?5, ?6, 'ok', ?7)",
+            params![
+                actor_role,
+                account_id,
+                item.thread_pk.to_string(),
+                summary,
+                rationale,
+                diff_json,
+                now_epoch
+            ],
+        )
+        .map_err(|e| map_sqlite_err("log batch ai triage", e))?;
+    }
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit upsert_ai_triage_batch", e))?;
+    Ok(updated_count)
+}
+
+fn exec_set_thread_ceo_review(
+    conn: &mut Connection,
+    thread_pk: i64,
+    status: CeoReviewStatus,
+    feedback_note: Option<&str>,
+    now_epoch: i64,
+) -> Result<(), AppError> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin set_thread_ceo_review", e))?;
+    let account_id: Option<String> = tx
+        .query_row(
+            "SELECT account_id FROM threads WHERE thread_pk = ?1",
+            params![thread_pk],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err("lookup thread for ceo review", e))?;
+    let Some(account_id) = account_id else {
+        return Err(AppError::Storage(StorageError::NotFound(format!(
+            "thread {thread_pk}"
+        ))));
+    };
+
+    tx.execute(
+        "UPDATE threads
+         SET ceo_review_status = ?1,
+             ceo_feedback_note = COALESCE(?2, ceo_feedback_note)
+         WHERE thread_pk = ?3",
+        params![status.as_str(), feedback_note, thread_pk],
+    )
+    .map_err(|e| map_sqlite_err("update thread ceo review", e))?;
+
+    let diff_json = serde_json::json!({
+        "ceo_review_status": status.as_str(),
+        "ceo_feedback_note": feedback_note
+    })
+    .to_string();
+    tx.execute(
+        "INSERT INTO agent_action_log (
+            actor_role, command, account_id, target_type, target_id,
+            summary, rationale, diff_json, status, created_at
+         ) VALUES ('ceo', 'ceo-review', ?1, 'thread', ?2, ?3, '', ?4, 'ok', ?5)",
+        params![
+            account_id,
+            thread_pk.to_string(),
+            format!("CEO review: {}", status.as_str()),
+            diff_json,
+            now_epoch
+        ],
+    )
+    .map_err(|e| map_sqlite_err("log thread ceo review", e))?;
+
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit set_thread_ceo_review", e))?;
+    Ok(())
+}
+
+fn exec_upsert_sender_profile(
+    conn: &mut Connection,
+    req: &UpsertSenderProfileReq,
+    updated_by: &str,
+    now_epoch: i64,
+) -> Result<SenderProfileDto, AppError> {
+    if req.match_kind != "email" && req.match_kind != "domain" {
+        return Err(AppError::Validation(
+            "match_kind must be 'email' or 'domain'".to_string(),
+        ));
+    }
+    let norm_val = req.match_value.trim().to_ascii_lowercase();
+    if norm_val.is_empty() {
+        return Err(AppError::Validation(
+            "match_value cannot be empty".to_string(),
+        ));
+    }
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    let prio_str = req.default_priority.map(|p| p.as_str().to_string());
+    let pa_str = req.default_proposed_action.map(|a| a.as_str().to_string());
+
+    conn.execute(
+        "INSERT INTO sender_profiles (
+            profile_id, account_id, match_kind, match_value, classification,
+            default_priority, default_proposed_action, notes, updated_by, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(account_id, match_kind, match_value) DO UPDATE SET
+            classification = excluded.classification,
+            default_priority = excluded.default_priority,
+            default_proposed_action = excluded.default_proposed_action,
+            notes = excluded.notes,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at",
+        params![
+            profile_id,
+            req.account_id,
+            req.match_kind,
+            norm_val,
+            req.classification.as_str(),
+            prio_str,
+            pa_str,
+            req.notes,
+            updated_by,
+            now_epoch
+        ],
+    )
+    .map_err(|e| map_sqlite_err("upsert sender profile", e))?;
+
+    let stored_id: String = conn
+        .query_row(
+            "SELECT profile_id FROM sender_profiles
+             WHERE account_id = ?1 AND match_kind = ?2 AND match_value = ?3",
+            params![req.account_id, req.match_kind, norm_val],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_err("reload sender profile id", e))?;
+
+    Ok(SenderProfileDto {
+        profile_id: stored_id,
+        account_id: req.account_id.clone(),
+        match_kind: req.match_kind.clone(),
+        match_value: norm_val,
+        classification: req.classification,
+        default_priority: req.default_priority,
+        default_proposed_action: req.default_proposed_action,
+        notes: req.notes.clone(),
+        updated_by: updated_by.to_string(),
+        updated_at: now_epoch,
+    })
+}
+
+fn exec_append_agent_action_log(
+    conn: &mut Connection,
+    entry: &NewAgentActionLog,
+) -> Result<i64, AppError> {
+    let diff_str = serde_json::to_string(&entry.diff_json)
+        .map_err(|e| AppError::Validation(format!("serialize diff_json: {e}")))?;
+    conn.execute(
+        "INSERT INTO agent_action_log (
+            actor_role, command, account_id, target_type, target_id,
+            summary, rationale, diff_json, status, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            entry.actor_role,
+            entry.command,
+            entry.account_id,
+            entry.target_type,
+            entry.target_id,
+            entry.summary,
+            entry.rationale,
+            diff_str,
+            entry.status,
+            entry.created_at
+        ],
+    )
+    .map_err(|e| map_sqlite_err("insert agent_action_log", e))?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn exec_register_draft_upload(
+    conn: &mut Connection,
+    upload: &DraftUploadDto,
+) -> Result<DraftUploadDto, AppError> {
+    conn.execute(
+        "INSERT INTO draft_uploads (
+            upload_id, account_id, uploaded_by, filename, mime_type,
+            size_bytes, sha256, storage_relpath, linked_approval_id, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            upload.upload_id,
+            upload.account_id,
+            upload.uploaded_by,
+            upload.filename,
+            upload.mime_type,
+            upload.size_bytes,
+            upload.sha256,
+            upload.storage_relpath,
+            upload.linked_approval_id,
+            upload.created_at
+        ],
+    )
+    .map_err(|e| map_sqlite_err("insert draft_upload", e))?;
+    Ok(upload.clone())
+}
+
+fn exec_detach_terminal_draft_uploads(
+    conn: &mut Connection,
+    approval_id: &str,
+) -> Result<usize, AppError> {
+    let rows = conn
+        .execute(
+            "UPDATE draft_uploads SET linked_approval_id = NULL WHERE linked_approval_id = ?1",
+            params![approval_id],
+        )
+        .map_err(|e| map_sqlite_err("detach terminal draft uploads", e))?;
+    Ok(rows)
+}
+
+fn exec_sweep_orphan_draft_uploads(
+    conn: &mut Connection,
+    older_than_epoch: i64,
+) -> Result<Vec<String>, AppError> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin sweep_orphan_draft_uploads", e))?;
+    let rows_to_delete: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT upload_id, storage_relpath FROM draft_uploads
+                 WHERE linked_approval_id IS NULL AND created_at < ?1",
+            )
+            .map_err(|e| map_sqlite_err("prepare sweep_orphan_draft_uploads", e))?;
+        let mapped = stmt
+            .query_map(params![older_than_epoch], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| map_sqlite_err("query sweep_orphan_draft_uploads", e))?;
+        let mut out = Vec::new();
+        for item in mapped {
+            out.push(item.map_err(|e| map_sqlite_err("read orphan upload row", e))?);
+        }
+        out
+    };
+    let mut del_relpaths = Vec::with_capacity(rows_to_delete.len());
+    if !rows_to_delete.is_empty() {
+        let mut del = tx
+            .prepare("DELETE FROM draft_uploads WHERE upload_id = ?1")
+            .map_err(|e| map_sqlite_err("prepare delete orphan upload", e))?;
+        for (uid, rel) in rows_to_delete {
+            del.execute(params![uid])
+                .map_err(|e| map_sqlite_err("delete orphan upload", e))?;
+            del_relpaths.push(rel);
+        }
+    }
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit sweep_orphan_draft_uploads", e))?;
+    Ok(del_relpaths)
+}
+
+fn exec_rename_user_label(
+    conn: &mut Connection,
+    account_id: &str,
+    gmail_label_id: &str,
+    new_name: &str,
+) -> Result<LabelDto, AppError> {
+    let rows = conn
+        .execute(
+            "UPDATE labels SET name = ?1
+             WHERE account_id = ?2 AND gmail_label_id = ?3 AND label_type = 'user'",
+            params![new_name, account_id, gmail_label_id],
+        )
+        .map_err(|e| map_sqlite_err("rename user label", e))?;
+    if rows == 0 {
+        return Err(AppError::Storage(StorageError::NotFound(format!(
+            "user label {gmail_label_id} on {account_id}"
+        ))));
+    }
+    Ok(LabelDto {
+        gmail_label_id: gmail_label_id.to_string(),
+        name: new_name.to_string(),
+        label_type: crate::domain::types::LabelType::User,
+    })
 }
 
 fn exec_batch_apply_triage(conn: &mut Connection, items: &[TriageItem]) -> Result<Vec<i64>, AppError> {
@@ -1754,14 +2470,22 @@ fn exec_upsert_draft_approval(
         .map_err(|e| AppError::Validation(format!("serialize to_addrs: {e}")))?;
     let cc_json = serde_json::to_string(&draft.cc_addrs)
         .map_err(|e| AppError::Validation(format!("serialize cc_addrs: {e}")))?;
+    let atts_json = serde_json::to_string(&draft.attachments)
+        .map_err(|e| AppError::Validation(format!("serialize attachments: {e}")))?;
 
-    conn.execute(
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin upsert_draft_approval", e))?;
+
+    tx.execute(
         "INSERT INTO draft_approvals (
             approval_id, account_id, thread_pk, gmail_draft_id, gmail_draft_message_id,
             active_idempotency_key, subject, to_addrs_json, cc_addrs_json, body_text,
+            body_format, body_html, draft_attachments_json, draft_kind, source_message_pk,
+            content_sha256, ceo_feedback_note,
             has_external_recipient, status, created_by, gmail_sent_msg_id,
             created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, 'pending_ceo', ?11, NULL, ?12, ?12)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL, ?16, 'pending_ceo', ?17, NULL, ?18, ?18)",
         params![
             approval_id,
             draft.account_id,
@@ -1772,12 +2496,35 @@ fn exec_upsert_draft_approval(
             to_json,
             cc_json,
             draft.body_text,
+            draft.body_format.as_str(),
+            draft.body_html,
+            atts_json,
+            draft.draft_kind.as_str(),
+            draft.source_message_pk,
+            draft.content_sha256,
             i32::from(draft.has_external_recipient),
             draft.created_by,
             draft.now_epoch
         ],
     )
     .map_err(|e| map_sqlite_err("insert draft_approval", e))?;
+
+    if !draft.attachments.is_empty() {
+        let mut link_stmt = tx
+            .prepare(
+                "UPDATE draft_uploads SET linked_approval_id = ?1
+                 WHERE upload_id = ?2 AND account_id = ?3",
+            )
+            .map_err(|e| map_sqlite_err("prepare link upload", e))?;
+        for att in &draft.attachments {
+            link_stmt
+                .execute(params![approval_id, att.upload_id, draft.account_id])
+                .map_err(|e| map_sqlite_err("link draft_upload", e))?;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit upsert_draft_approval", e))?;
 
     Ok(DraftApprovalDto {
         approval_id,
@@ -1789,11 +2536,20 @@ fn exec_upsert_draft_approval(
         to_addrs: draft.to_addrs.clone(),
         cc_addrs: draft.cc_addrs.clone(),
         body_text: draft.body_text.clone(),
+        body_format: draft.body_format,
+        body_html: draft.body_html.clone(),
+        attachments: draft.attachments.clone(),
+        draft_kind: draft.draft_kind,
+        source_message_pk: draft.source_message_pk,
+        content_sha256: draft.content_sha256.clone(),
+        ceo_feedback_note: None,
         has_external_recipient: draft.has_external_recipient,
         status: DraftStatus::PendingCeo,
         created_by: draft.created_by.clone(),
         gmail_sent_msg_id: None,
         updated_at: draft.now_epoch,
+        send_policy_route: None,
+        policy_eligibility: None,
     })
 }
 
@@ -1807,19 +2563,30 @@ struct RawDraftRow {
     to_json: String,
     cc_json: String,
     body_text: String,
+    body_format: String,
+    body_html: Option<String>,
+    atts_json: String,
+    draft_kind: String,
+    source_message_pk: Option<i64>,
+    content_sha256: String,
+    ceo_feedback_note: Option<String>,
     has_ext: i64,
     status_str: String,
     created_by: String,
     gmail_sent_msg_id: Option<String>,
     updated_at: i64,
+    send_policy_route: Option<String>,
 }
 
 fn load_draft_row_in_tx(tx: &Transaction<'_>, approval_id: &str) -> Result<DraftApprovalDto, AppError> {
     let row: Option<RawDraftRow> = tx
         .query_row(
             "SELECT approval_id, account_id, thread_pk, gmail_draft_id, gmail_draft_message_id,
-                    subject, to_addrs_json, cc_addrs_json, body_text, has_external_recipient,
-                    status, created_by, gmail_sent_msg_id, updated_at
+                    subject, to_addrs_json, cc_addrs_json, body_text,
+                    body_format, body_html, draft_attachments_json, draft_kind, source_message_pk,
+                    content_sha256, ceo_feedback_note,
+                    has_external_recipient, status, created_by, gmail_sent_msg_id, updated_at,
+                    send_policy_route
              FROM draft_approvals WHERE approval_id = ?1",
             params![approval_id],
             |r| {
@@ -1833,61 +2600,169 @@ fn load_draft_row_in_tx(tx: &Transaction<'_>, approval_id: &str) -> Result<Draft
                     to_json: r.get(6)?,
                     cc_json: r.get(7)?,
                     body_text: r.get(8)?,
-                    has_ext: r.get(9)?,
-                    status_str: r.get(10)?,
-                    created_by: r.get(11)?,
-                    gmail_sent_msg_id: r.get(12)?,
-                    updated_at: r.get(13)?,
+                    body_format: r.get(9)?,
+                    body_html: r.get(10)?,
+                    atts_json: r.get(11)?,
+                    draft_kind: r.get(12)?,
+                    source_message_pk: r.get(13)?,
+                    content_sha256: r.get(14)?,
+                    ceo_feedback_note: r.get(15)?,
+                    has_ext: r.get(16)?,
+                    status_str: r.get(17)?,
+                    created_by: r.get(18)?,
+                    gmail_sent_msg_id: r.get(19)?,
+                    updated_at: r.get(20)?,
+                    send_policy_route: r.get(21)?,
                 })
             },
         )
         .optional()
         .map_err(|e| map_sqlite_err("load draft approval", e))?;
 
-    let Some(RawDraftRow {
-        approval_id,
-        account_id,
-        thread_pk,
-        gmail_draft_id,
-        gmail_draft_message_id,
-        subject,
-        to_json,
-        cc_json,
-        body_text,
-        has_ext,
-        status_str,
-        created_by,
-        gmail_sent_msg_id,
-        updated_at,
-    }) = row
-    else {
+    let Some(r) = row else {
         return Err(AppError::Storage(StorageError::NotFound(format!(
             "draft_approval {approval_id}"
         ))));
     };
 
-    let to_addrs: Vec<String> = serde_json::from_str(&to_json)
+    let to_addrs: Vec<String> = serde_json::from_str(&r.to_json)
         .map_err(|e| AppError::Storage(StorageError::Sqlite(format!("parse to_addrs_json: {e}"))))?;
-    let cc_addrs: Vec<String> = serde_json::from_str(&cc_json)
+    let cc_addrs: Vec<String> = serde_json::from_str(&r.cc_json)
         .map_err(|e| AppError::Storage(StorageError::Sqlite(format!("parse cc_addrs_json: {e}"))))?;
-    let status = status_str.parse::<DraftStatus>()?;
+    let attachments: Vec<DraftAttachmentRef> = serde_json::from_str(&r.atts_json)
+        .map_err(|e| AppError::Storage(StorageError::Sqlite(format!("parse draft_attachments_json: {e}"))))?;
+    let status = r.status_str.parse::<DraftStatus>()?;
+    let body_format = r.body_format.parse::<DraftBodyFormat>()?;
+    let draft_kind = r.draft_kind.parse::<DraftKind>()?;
+    let send_policy_route = r
+        .send_policy_route
+        .as_deref()
+        .map(str::parse::<SendPolicyRoute>)
+        .transpose()?;
 
     Ok(DraftApprovalDto {
-        approval_id,
-        account_id,
-        thread_pk,
-        gmail_draft_id,
-        gmail_draft_message_id,
-        subject,
+        approval_id: r.approval_id,
+        account_id: r.account_id,
+        thread_pk: r.thread_pk,
+        gmail_draft_id: r.gmail_draft_id,
+        gmail_draft_message_id: r.gmail_draft_message_id,
+        subject: r.subject,
         to_addrs,
         cc_addrs,
-        body_text,
-        has_external_recipient: has_ext != 0,
+        body_text: r.body_text,
+        body_format,
+        body_html: r.body_html,
+        attachments,
+        draft_kind,
+        source_message_pk: r.source_message_pk,
+        content_sha256: r.content_sha256,
+        ceo_feedback_note: r.ceo_feedback_note,
+        has_external_recipient: r.has_ext != 0,
         status,
-        created_by,
-        gmail_sent_msg_id,
-        updated_at,
+        created_by: r.created_by,
+        gmail_sent_msg_id: r.gmail_sent_msg_id,
+        updated_at: r.updated_at,
+        send_policy_route,
+        policy_eligibility: None,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_update_draft_full(
+    conn: &mut Connection,
+    approval_id: &str,
+    new_gmail_draft_msg_id: &str,
+    subject: &str,
+    to_addrs: &[String],
+    cc_addrs: &[String],
+    body_text: &str,
+    body_format: DraftBodyFormat,
+    body_html: Option<&str>,
+    attachments: &[DraftAttachmentRef],
+    content_sha256: &str,
+    has_external_recipient: bool,
+    now_epoch: i64,
+) -> Result<DraftApprovalDto, AppError> {
+    let to_json = serde_json::to_string(to_addrs)
+        .map_err(|e| AppError::Validation(format!("serialize to_addrs: {e}")))?;
+    let cc_json = serde_json::to_string(cc_addrs)
+        .map_err(|e| AppError::Validation(format!("serialize cc_addrs: {e}")))?;
+    let atts_json = serde_json::to_string(attachments)
+        .map_err(|e| AppError::Validation(format!("serialize attachments: {e}")))?;
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin update_draft_full", e))?;
+    let existing = load_draft_row_in_tx(&tx, approval_id)?;
+    if existing.status != DraftStatus::PendingCeo {
+        return Err(AppError::Conflict(format!(
+            "draft approval {approval_id} has status '{}', expected 'pending_ceo'",
+            existing.status.as_str()
+        )));
+    }
+
+    let rows = tx
+        .execute(
+            "UPDATE draft_approvals SET
+                gmail_draft_message_id = ?1,
+                subject = ?2,
+                to_addrs_json = ?3,
+                cc_addrs_json = ?4,
+                body_text = ?5,
+                body_format = ?6,
+                body_html = ?7,
+                draft_attachments_json = ?8,
+                content_sha256 = ?9,
+                has_external_recipient = ?10,
+                updated_at = ?11
+             WHERE approval_id = ?12 AND status = 'pending_ceo'",
+            params![
+                new_gmail_draft_msg_id,
+                subject,
+                to_json,
+                cc_json,
+                body_text,
+                body_format.as_str(),
+                body_html,
+                atts_json,
+                content_sha256,
+                i32::from(has_external_recipient),
+                now_epoch,
+                approval_id
+            ],
+        )
+        .map_err(|e| map_sqlite_err("update draft_approval full", e))?;
+    if rows == 0 {
+        return Err(AppError::Conflict(format!(
+            "draft approval {approval_id} changed concurrently"
+        )));
+    }
+
+    // Detach previous upload links for this draft and re-link the active attachment set.
+    tx.execute(
+        "UPDATE draft_uploads SET linked_approval_id = NULL WHERE linked_approval_id = ?1",
+        params![approval_id],
+    )
+    .map_err(|e| map_sqlite_err("clear old upload links", e))?;
+
+    if !attachments.is_empty() {
+        let mut link_stmt = tx
+            .prepare(
+                "UPDATE draft_uploads SET linked_approval_id = ?1
+                 WHERE upload_id = ?2 AND account_id = ?3",
+            )
+            .map_err(|e| map_sqlite_err("prepare relink upload", e))?;
+        for att in attachments {
+            link_stmt
+                .execute(params![approval_id, att.upload_id, existing.account_id])
+                .map_err(|e| map_sqlite_err("relink draft_upload", e))?;
+        }
+    }
+
+    let updated = load_draft_row_in_tx(&tx, approval_id)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit update_draft_full", e))?;
+    Ok(updated)
 }
 
 fn exec_patch_draft_approval(
@@ -1962,6 +2837,7 @@ fn exec_patch_draft_approval(
 fn exec_batch_dismiss_drafts(
     conn: &mut Connection,
     approval_ids: &[String],
+    ceo_feedback_note: Option<&str>,
 ) -> Result<usize, AppError> {
     let now = current_epoch_secs();
     let tx = conn
@@ -1972,19 +2848,57 @@ fn exec_batch_dismiss_drafts(
         let mut stmt = tx
             .prepare(
                 "UPDATE draft_approvals
-                 SET status = 'dismissed', updated_at = ?1
-                 WHERE approval_id = ?2 AND status = 'pending_ceo'",
+                 SET status = 'dismissed',
+                     ceo_feedback_note = COALESCE(?1, ceo_feedback_note),
+                     updated_at = ?2
+                 WHERE approval_id = ?3 AND status = 'pending_ceo'",
             )
             .map_err(|e| map_sqlite_err("prepare dismiss draft", e))?;
+        let mut detach = tx
+            .prepare(
+                "UPDATE draft_uploads SET linked_approval_id = NULL WHERE linked_approval_id = ?1",
+            )
+            .map_err(|e| map_sqlite_err("prepare detach upload on dismiss", e))?;
         for id in approval_ids {
-            dismissed += stmt
-                .execute(params![now, id])
+            let changed = stmt
+                .execute(params![ceo_feedback_note, now, id])
                 .map_err(|e| map_sqlite_err("dismiss draft", e))?;
+            if changed > 0 {
+                detach
+                    .execute(params![id])
+                    .map_err(|e| map_sqlite_err("detach upload on dismiss", e))?;
+                dismissed += changed;
+            }
         }
     }
     tx.commit()
         .map_err(|e| map_sqlite_err("commit batch_dismiss_drafts", e))?;
     Ok(dismissed)
+}
+
+fn exec_mark_draft_synced_externally(
+    conn: &mut Connection,
+    approval_id: &str,
+) -> Result<(), AppError> {
+    let now = current_epoch_secs();
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin mark_draft_synced_externally", e))?;
+    tx.execute(
+        "UPDATE draft_approvals
+         SET status = 'synced_externally', active_idempotency_key = NULL, updated_at = ?1
+         WHERE approval_id = ?2",
+        params![now, approval_id],
+    )
+    .map_err(|e| map_sqlite_err("mark draft synced_externally", e))?;
+    tx.execute(
+        "UPDATE draft_uploads SET linked_approval_id = NULL WHERE linked_approval_id = ?1",
+        params![approval_id],
+    )
+    .map_err(|e| map_sqlite_err("detach uploads on synced_externally", e))?;
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit mark_draft_synced_externally", e))?;
+    Ok(())
 }
 
 fn exec_acquire_send_idempotency(
@@ -2091,6 +3005,8 @@ fn exec_update_draft_after_remote_patch(
         .map_err(|e| AppError::Validation(format!("serialize to_addrs: {e}")))?;
     let cc_json = serde_json::to_string(&content.cc_addrs)
         .map_err(|e| AppError::Validation(format!("serialize cc_addrs: {e}")))?;
+    let atts_json = serde_json::to_string(&content.attachments)
+        .map_err(|e| AppError::Validation(format!("serialize attachments: {e}")))?;
 
     let rows = conn
         .execute(
@@ -2100,15 +3016,23 @@ fn exec_update_draft_after_remote_patch(
                 to_addrs_json = ?3,
                 cc_addrs_json = ?4,
                 body_text = ?5,
-                has_external_recipient = ?6,
-                updated_at = ?7
-             WHERE approval_id = ?8",
+                body_format = ?6,
+                body_html = ?7,
+                draft_attachments_json = ?8,
+                content_sha256 = ?9,
+                has_external_recipient = ?10,
+                updated_at = ?11
+             WHERE approval_id = ?12",
             params![
                 new_gmail_draft_msg_id,
                 content.subject,
                 to_json,
                 cc_json,
                 content.body_text,
+                content.body_format.as_str(),
+                content.body_html,
+                atts_json,
+                content.content_sha256,
                 i32::from(content.has_external_recipient),
                 now,
                 approval_id
@@ -2193,6 +3117,8 @@ fn exec_finalize_draft_sent(
         .map_err(|e| AppError::Validation(format!("serialize to_addrs: {e}")))?;
     let cc_json = serde_json::to_string(&final_content.cc_addrs)
         .map_err(|e| AppError::Validation(format!("serialize cc_addrs: {e}")))?;
+    let atts_json = serde_json::to_string(&final_content.attachments)
+        .map_err(|e| AppError::Validation(format!("serialize attachments: {e}")))?;
 
     let tx = conn
         .transaction()
@@ -2208,15 +3134,24 @@ fn exec_finalize_draft_sent(
                 to_addrs_json = ?3,
                 cc_addrs_json = ?4,
                 body_text = ?5,
-                has_external_recipient = ?6,
-                updated_at = ?7
-             WHERE approval_id = ?8 AND active_idempotency_key = ?9",
+                body_format = ?6,
+                body_html = ?7,
+                draft_attachments_json = ?8,
+                content_sha256 = ?9,
+                has_external_recipient = ?10,
+                send_policy_route = COALESCE(send_policy_route, 'ceo_web'),
+                updated_at = ?11
+             WHERE approval_id = ?12 AND active_idempotency_key = ?13",
             params![
                 gmail_sent_msg_id,
                 final_content.subject,
                 to_json,
                 cc_json,
                 final_content.body_text,
+                final_content.body_format.as_str(),
+                final_content.body_html,
+                atts_json,
+                final_content.content_sha256,
                 i32::from(final_content.has_external_recipient),
                 sent_at,
                 approval_id,
@@ -2242,6 +3177,12 @@ fn exec_finalize_draft_sent(
             ))),
         };
     }
+
+    tx.execute(
+        "UPDATE draft_uploads SET linked_approval_id = NULL WHERE linked_approval_id = ?1",
+        params![approval_id],
+    )
+    .map_err(|e| map_sqlite_err("detach uploads on finalize_draft_sent", e))?;
 
     tx.execute(
         "UPDATE send_idempotency SET state = 'sent' WHERE idempotency_key = ?1",
@@ -2389,4 +3330,315 @@ fn exec_run_maintenance_gc(
         purged_ops,
         checkpointed_truncate,
     })
+}
+
+fn normalize_policy_pattern(kind: SendPolicyRuleKind, raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(['\r', '\n', '\0']) {
+        return Err(AppError::Validation("invalid pattern_or_slug".to_string()));
+    }
+    match kind {
+        SendPolicyRuleKind::WhitelistEmail => {
+            if !trimmed.contains('@') || trimmed.starts_with('@') || trimmed.ends_with('@') {
+                return Err(AppError::Validation(format!(
+                    "whitelist_email pattern must be user@domain (got '{trimmed}')"
+                )));
+            }
+        }
+        SendPolicyRuleKind::WhitelistDomain => {
+            let cleaned = trimmed.strip_prefix('@').unwrap_or(&trimmed);
+            if cleaned.is_empty() || cleaned.contains('@') || !cleaned.contains('.') {
+                return Err(AppError::Validation(format!(
+                    "whitelist_domain pattern must be valid domain (got '{trimmed}')"
+                )));
+            }
+            return Ok(cleaned.to_string());
+        }
+        SendPolicyRuleKind::ScheduledProfile => {}
+    }
+    Ok(trimmed)
+}
+
+fn exec_create_send_policy_rule(
+    conn: &mut Connection,
+    req: &CreateSendPolicyRuleReq,
+    created_by_ceo: &str,
+    now_epoch: i64,
+) -> Result<SendPolicyRuleDto, AppError> {
+    let pattern = normalize_policy_pattern(req.rule_kind, &req.pattern_or_slug)?;
+    let locked_to: Vec<String> = req
+        .locked_to
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if req.rule_kind == SendPolicyRuleKind::ScheduledProfile && locked_to.is_empty() {
+        return Err(AppError::Validation(
+            "scheduled_profile rule requires non-empty locked_to recipient set".to_string(),
+        ));
+    }
+    let max_per_hour = req.max_per_hour.unwrap_or(30).clamp(1, 200);
+    let max_per_day = req.max_per_day.unwrap_or(50).clamp(1, 1000);
+    let enabled = req.enabled.unwrap_or(true);
+    let locked_json = serde_json::to_string(&locked_to)
+        .map_err(|e| AppError::Validation(format!("serialize locked_to: {e}")))?;
+    let rule_id = uuid::Uuid::new_v4().to_string();
+
+    conn.execute(
+        "INSERT INTO send_policy_rules
+            (rule_id, account_id, rule_kind, pattern_or_slug, locked_to_json,
+             max_per_hour, max_per_day, enabled, created_by_ceo, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+        params![
+            rule_id,
+            req.account_id,
+            req.rule_kind.as_str(),
+            pattern,
+            locked_json,
+            max_per_hour,
+            max_per_day,
+            i32::from(enabled),
+            created_by_ceo,
+            now_epoch,
+        ],
+    )
+    .map_err(|e| {
+        if let rusqlite::Error::SqliteFailure(err, _) = &e {
+            if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                return AppError::Conflict(format!(
+                    "duplicate send_policy_rule for account '{}' kind '{}' pattern '{}'",
+                    req.account_id,
+                    req.rule_kind.as_str(),
+                    pattern
+                ));
+            }
+        }
+        map_sqlite_err("insert send_policy_rule", e)
+    })?;
+
+    Ok(SendPolicyRuleDto {
+        rule_id,
+        account_id: req.account_id.clone(),
+        rule_kind: req.rule_kind,
+        pattern_or_slug: pattern,
+        locked_to,
+        max_per_hour,
+        max_per_day,
+        enabled,
+        created_by_ceo: created_by_ceo.to_string(),
+        created_at: now_epoch,
+        updated_at: now_epoch,
+    })
+}
+
+type RawPolicyRuleRow = (String, String, String, String, i64, i64, i64, String, i64);
+
+fn exec_update_send_policy_rule(
+    conn: &mut Connection,
+    rule_id: &str,
+    req: &UpdateSendPolicyRuleReq,
+    now_epoch: i64,
+) -> Result<SendPolicyRuleDto, AppError> {
+    let row: Option<RawPolicyRuleRow> = conn
+        .query_row(
+            "SELECT account_id, rule_kind, pattern_or_slug, locked_to_json,
+                    max_per_hour, max_per_day, enabled, created_by_ceo, created_at
+             FROM send_policy_rules WHERE rule_id = ?1",
+            params![rule_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err("select send_policy_rule", e))?;
+    let Some((
+        account_id,
+        kind_str,
+        cur_pattern,
+        cur_locked_json,
+        cur_hour,
+        cur_day,
+        cur_enabled,
+        created_by_ceo,
+        created_at,
+    )) = row
+    else {
+        return Err(AppError::Storage(StorageError::NotFound(format!(
+            "send_policy_rule {rule_id}"
+        ))));
+    };
+
+    let rule_kind = kind_str.parse::<SendPolicyRuleKind>()?;
+    let pattern = match &req.pattern_or_slug {
+        Some(p) => normalize_policy_pattern(rule_kind, p)?,
+        None => cur_pattern,
+    };
+    let locked_to: Vec<String> = match &req.locked_to {
+        Some(list) => list
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => serde_json::from_str(&cur_locked_json).unwrap_or_default(),
+    };
+    if rule_kind == SendPolicyRuleKind::ScheduledProfile && locked_to.is_empty() {
+        return Err(AppError::Validation(
+            "scheduled_profile rule requires non-empty locked_to recipient set".to_string(),
+        ));
+    }
+    let max_per_hour = req.max_per_hour.unwrap_or(cur_hour).clamp(1, 200);
+    let max_per_day = req.max_per_day.unwrap_or(cur_day).clamp(1, 1000);
+    let enabled = req.enabled.unwrap_or(cur_enabled != 0);
+    let locked_json = serde_json::to_string(&locked_to)
+        .map_err(|e| AppError::Validation(format!("serialize locked_to: {e}")))?;
+
+    conn.execute(
+        "UPDATE send_policy_rules SET
+            pattern_or_slug = ?1, locked_to_json = ?2,
+            max_per_hour = ?3, max_per_day = ?4, enabled = ?5, updated_at = ?6
+         WHERE rule_id = ?7",
+        params![
+            pattern,
+            locked_json,
+            max_per_hour,
+            max_per_day,
+            i32::from(enabled),
+            now_epoch,
+            rule_id,
+        ],
+    )
+    .map_err(|e| {
+        if let rusqlite::Error::SqliteFailure(err, _) = &e {
+            if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                return AppError::Conflict("duplicate send_policy_rule pattern".to_string());
+            }
+        }
+        map_sqlite_err("update send_policy_rule", e)
+    })?;
+
+    Ok(SendPolicyRuleDto {
+        rule_id: rule_id.to_string(),
+        account_id,
+        rule_kind,
+        pattern_or_slug: pattern,
+        locked_to,
+        max_per_hour,
+        max_per_day,
+        enabled,
+        created_by_ceo,
+        created_at,
+        updated_at: now_epoch,
+    })
+}
+
+fn exec_delete_send_policy_rule(conn: &mut Connection, rule_id: &str) -> Result<bool, AppError> {
+    let deleted = conn
+        .execute(
+            "DELETE FROM send_policy_rules WHERE rule_id = ?1",
+            params![rule_id],
+        )
+        .map_err(|e| map_sqlite_err("delete send_policy_rule", e))?;
+    if deleted == 0 {
+        return Err(AppError::Storage(StorageError::NotFound(format!(
+            "send_policy_rule {rule_id}"
+        ))));
+    }
+    Ok(true)
+}
+
+fn exec_set_chat_confirm_enabled(
+    conn: &mut Connection,
+    enabled: bool,
+    now_epoch: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO system_kv (key, value, expires_at, updated_at)
+         VALUES ('send_policy:chat_confirm_enabled', ?1, NULL, ?2)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            expires_at = NULL,
+            updated_at = excluded.updated_at",
+        params![if enabled { "true" } else { "false" }, now_epoch],
+    )
+    .map_err(|e| map_sqlite_err("set chat_confirm_enabled", e))?;
+    Ok(())
+}
+
+fn exec_insert_policy_audit_attempt(
+    conn: &mut Connection,
+    attempt: &NewPolicyAuditAttempt,
+) -> Result<i64, AppError> {
+    let rec_json = serde_json::to_string(&attempt.recipients)
+        .map_err(|e| AppError::Validation(format!("serialize recipients: {e}")))?;
+    conn.execute(
+        "INSERT INTO send_policy_audit_log
+            (approval_id, account_id, policy_route, rule_id, cycle_key,
+             content_sha256, execution_context, recipients_json, gmail_sent_msg_id,
+             status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
+        params![
+            attempt.approval_id,
+            attempt.account_id,
+            attempt.policy_route.as_str(),
+            attempt.rule_id,
+            attempt.cycle_key,
+            attempt.content_sha256,
+            attempt.execution_context.as_str(),
+            rec_json,
+            attempt.status.as_str(),
+            attempt.created_at,
+        ],
+    )
+    .map_err(|e| {
+        if let rusqlite::Error::SqliteFailure(err, _) = &e {
+            if err.code == rusqlite::ErrorCode::ConstraintViolation {
+                return AppError::Conflict(
+                    "duplicate policy cycle execution (in_flight/sent/uncertain already exists)"
+                        .to_string(),
+                );
+            }
+        }
+        map_sqlite_err("insert send_policy_audit_log", e)
+    })?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn exec_finalize_policy_audit_status(
+    conn: &mut Connection,
+    audit_id: i64,
+    approval_id: &str,
+    status: PolicyAuditStatus,
+    gmail_sent_msg_id: Option<&str>,
+    draft_route: Option<SendPolicyRoute>,
+) -> Result<(), AppError> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_sqlite_err("begin finalize_policy_audit", e))?;
+    tx.execute(
+        "UPDATE send_policy_audit_log
+         SET status = ?1, gmail_sent_msg_id = COALESCE(?2, gmail_sent_msg_id)
+         WHERE audit_id = ?3",
+        params![status.as_str(), gmail_sent_msg_id, audit_id],
+    )
+    .map_err(|e| map_sqlite_err("update send_policy_audit_log", e))?;
+    if let Some(route) = draft_route {
+        tx.execute(
+            "UPDATE draft_approvals SET send_policy_route = ?1 WHERE approval_id = ?2",
+            params![route.as_str(), approval_id],
+        )
+        .map_err(|e| map_sqlite_err("set draft send_policy_route", e))?;
+    }
+    tx.commit()
+        .map_err(|e| map_sqlite_err("commit finalize_policy_audit", e))?;
+    Ok(())
 }

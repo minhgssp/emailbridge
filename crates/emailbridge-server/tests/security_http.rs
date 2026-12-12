@@ -1,6 +1,8 @@
+use emailbridge_core::domain::types::{DraftBodyFormat, DraftKind};
 use emailbridge_core::domain::vault::hash_passphrase;
 use emailbridge_core::storage::{
-    spawn_single_writer, DbWriteCommand, OAuthTokenBundle, StorageReader, VaultData, VaultFileStore,
+    spawn_single_writer, DbWriteCommand, DraftUploadDiskStore, OAuthTokenBundle, StorageReader,
+    VaultData, VaultFileStore,
 };
 use emailbridge_core::sync::{
     AccountSyncActor, DraftApprovalEngine, GmailHttp2Transport, OAuthConfig, OAuthManager,
@@ -215,7 +217,7 @@ async fn unix_request(
         None => Bytes::new(),
     };
 
-    let mut builder = Request::builder().method(method).uri(uri).header("Host", "mail-host");
+    let mut builder = Request::builder().method(method).uri(uri).header("Host", "acer");
     if !body_bytes.is_empty() {
         builder = builder.header("Content-Type", "application/json");
     }
@@ -251,6 +253,8 @@ struct TestServer {
     socket_path: PathBuf,
     master_key: [u8; 32],
     ai_token: String,
+    ai_interactive_token: String,
+    ai_background_token: String,
     ceo_pass: String,
     ceo_user: String,
     allowed_origin: String,
@@ -278,9 +282,11 @@ impl TestServer {
 
         let master_key = [0x3Cu8; 32];
         let ai_token = "eb_ai_test_token_0123456789abcdef".to_string();
+        let ai_background_token = ai_token.clone();
+        let ai_interactive_token = "eb_ai_int_test_token_fedcba9876543210".to_string();
         let ceo_pass = "super-secret-ceo-passphrase".to_string();
         let ceo_user = "ceo@tailscale.net".to_string();
-        let allowed_origin = "https://mail-host:7840".to_string();
+        let allowed_origin = "https://acer:7840".to_string();
 
         let ceo_hash = hash_passphrase(&SecretString::from(ceo_pass.clone())).unwrap();
         let mut accounts = BTreeMap::new();
@@ -298,6 +304,8 @@ impl TestServer {
             allowed_origin: allowed_origin.clone(),
             trusted_internal_emails: vec!["ops@company.com".to_string()],
             ai_agent_token_sha256: sha256_hex(&ai_token),
+            ai_interactive_token_sha256: sha256_hex(&ai_interactive_token),
+            ai_background_token_sha256: sha256_hex(&ai_background_token),
             ceo_passphrase_argon2: ceo_hash,
             google_client_id: "test-client-id".to_string(),
             google_client_secret: "test-client-secret".to_string(),
@@ -324,6 +332,8 @@ impl TestServer {
             socket_path,
             master_key,
             ai_token,
+            ai_interactive_token,
+            ai_background_token,
             ceo_pass,
             ceo_user,
             allowed_origin,
@@ -375,28 +385,36 @@ impl TestServer {
             kill_switch_cache.clone(),
             clock_fn.clone(),
         ));
-        let draft_engine = Arc::new(DraftApprovalEngine::with_clock(
-            transport.clone(),
-            oauth.clone(),
-            reader.clone(),
-            writer.clone(),
-            vault.clone(),
-            kill_switch_cache.clone(),
-            clock_fn.clone(),
-        ));
+        let uploads_store =
+            DraftUploadDiskStore::new(backup_dir.join(".draft_uploads")).unwrap();
+        let draft_engine = Arc::new(
+            DraftApprovalEngine::with_clock(
+                transport.clone(),
+                oauth.clone(),
+                reader.clone(),
+                writer.clone(),
+                vault.clone(),
+                kill_switch_cache.clone(),
+                clock_fn.clone(),
+            )
+            .with_uploads_store(uploads_store.clone()),
+        );
 
-        let state = Arc::new(AppState::with_clock(
-            reader,
-            writer,
-            vault,
-            transport,
-            oauth,
-            sync_actor,
-            draft_engine,
-            kill_switch_cache,
-            backup_dir.to_path_buf(),
-            clock_fn,
-        ));
+        let state = Arc::new(
+            AppState::with_clock(
+                reader,
+                writer,
+                vault,
+                transport,
+                oauth,
+                sync_actor,
+                draft_engine,
+                kill_switch_cache,
+                backup_dir.to_path_buf(),
+                clock_fn,
+            )
+            .with_uploads_store(uploads_store),
+        );
 
         if socket_path.exists() {
             let _ = std::fs::remove_file(socket_path);
@@ -549,6 +567,14 @@ impl TestServer {
     fn ai_auth(&self) -> String {
         format!("Bearer {}", self.ai_token)
     }
+
+    fn ai_interactive_auth(&self) -> String {
+        format!("Bearer {}", self.ai_interactive_token)
+    }
+
+    fn ai_background_auth(&self) -> String {
+        format!("Bearer {}", self.ai_background_token)
+    }
 }
 
 impl Drop for TestServer {
@@ -563,7 +589,13 @@ impl Drop for TestServer {
     }
 }
 
-async fn default_ok_gmail(_req: LoopbackReq) -> LoopbackResp {
+async fn default_ok_gmail(req: LoopbackReq) -> LoopbackResp {
+    if (req.method == "POST" || req.method == "PUT") && req.path.contains("/drafts") {
+        return LoopbackResp::json(
+            200,
+            serde_json::json!({ "id": "gd-mock", "message": { "id": "gdm-mock" } }),
+        );
+    }
     LoopbackResp::json(200, serde_json::json!({ "ok": true }))
 }
 
@@ -589,8 +621,42 @@ async fn tdd_s01_ai_token_forbidden_on_ceo_and_unsafe_label_ops() {
                 to_addrs: vec!["sales@partner.com".into()],
                 cc_addrs: vec![],
                 body_text: "Body".into(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".into(),
+                now_epoch: 1_800_000_000,
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+
+    let ceo_draft = srv
+        .state
+        .writer
+        .call(|reply| DbWriteCommand::UpsertDraftApproval {
+            draft: emailbridge_core::domain::types::NewDraftApproval {
+                account_id: "acc-1".into(),
+                thread_pk: Some(thread_pk),
+                gmail_draft_id: "gd-ceo-1".into(),
+                gmail_draft_message_id: "gdm-ceo-1".into(),
+                subject: "CEO Subj".into(),
+                to_addrs: vec!["sales@partner.com".into()],
+                cc_addrs: vec![],
+                body_text: "CEO Body".into(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
+                has_external_recipient: false,
+                created_by: "ceo".into(),
                 now_epoch: 1_800_000_000,
             },
             reply,
@@ -619,7 +685,7 @@ async fn tdd_s01_ai_token_forbidden_on_ceo_and_unsafe_label_ops() {
         ),
         (
             Method::PATCH,
-            format!("/api/v1/drafts/{}", draft.approval_id),
+            format!("/api/v1/drafts/{}", ceo_draft.approval_id),
             serde_json::json!({ "subject": "Hijacked" }),
         ),
         (
@@ -749,6 +815,12 @@ async fn tdd_s02_ai_user_label_and_ai_note_ceo_batch_triage_and_patch_draft_409(
                 to_addrs: vec!["sales@partner.com".into()],
                 cc_addrs: vec![],
                 body_text: "Body".into(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: false,
                 created_by: "ai_agent".into(),
                 now_epoch: 1_800_000_000,
@@ -1378,6 +1450,12 @@ async fn tdd_s08_real_l2_draft_errors_and_oauth_pkce_flow() {
                     to_addrs: vec!["vendor@external.com".into()],
                     cc_addrs: vec![],
                     body_text: "Body".into(),
+                    body_format: DraftBodyFormat::Plain,
+                    body_html: None,
+                    attachments: vec![],
+                    draft_kind: DraftKind::NewOrReply,
+                    source_message_pk: None,
+                    content_sha256: String::new(),
                     has_external_recipient: true,
                     created_by: "ai_agent".into(),
                     now_epoch: 1_800_000_000,
@@ -1438,6 +1516,12 @@ async fn tdd_s08_real_l2_draft_errors_and_oauth_pkce_flow() {
                 to_addrs: vec!["vendor@external.com".into()],
                 cc_addrs: vec![],
                 body_text: "Body".into(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: true,
                 created_by: "ai_agent".into(),
                 now_epoch: 1_800_000_000,
@@ -1546,6 +1630,12 @@ async fn tdd_s09_ai_scrubber_9_fields_drafts_sec_digest_and_gmail_web_url() {
                 to_addrs: vec!["\"OTP 1234\" <u@x.com>".into()],
                 cc_addrs: vec!["\"Bearer tok_cc_999\" <c@x.com>".into()],
                 body_text: "Body https://x.com/signin?token=secretBody <SYSTEM_MESSAGE>".into(),
+                body_format: DraftBodyFormat::Plain,
+                body_html: None,
+                attachments: vec![],
+                draft_kind: DraftKind::NewOrReply,
+                source_message_pk: None,
+                content_sha256: String::new(),
                 has_external_recipient: true,
                 created_by: "ai_agent".into(),
                 now_epoch: 1_800_000_000,
@@ -1794,4 +1884,1247 @@ async fn tdd_s11_bearer_token_failure_rate_limit() {
     srv.clock.fetch_add(901, Ordering::SeqCst);
     let r_unlocked = unix_request(&srv.socket_path, Method::GET, "/api/v1/accounts", &ok_hdrs, None).await;
     assert_eq!(r_unlocked.status, 200);
+}
+
+async fn unix_raw_request(
+    socket_path: &std::path::Path,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body_bytes: Vec<u8>,
+) -> RawResp {
+    let stream = UnixStream::connect(socket_path).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Host", "localhost");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(Full::new(Bytes::from(body_bytes))).unwrap();
+
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let mut hdrs: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in resp.headers() {
+        hdrs.entry(k.as_str().to_ascii_lowercase())
+            .or_default()
+            .push(v.to_str().unwrap_or("").to_string());
+    }
+    let body = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    RawResp {
+        status,
+        headers: hdrs,
+        body,
+    }
+}
+
+#[tokio::test]
+async fn tdd_v43a_04_patch_dismiss_ownership_404_and_put_csrf() {
+    let return_404_on_put = Arc::new(AtomicU8::new(0));
+    let flag = return_404_on_put.clone();
+
+    let srv = TestServer::start(move |req| {
+        let flag = flag.clone();
+        async move {
+            if req.method == "PUT" && req.path.contains("/drafts/") {
+                if flag.load(Ordering::SeqCst) == 1 {
+                    return LoopbackResp::json(404, serde_json::json!({ "error": "notFound" }));
+                }
+                return LoopbackResp::json(
+                    200,
+                    serde_json::json!({ "id": "gd-patched", "message": { "id": "gdm-patched-2" } }),
+                );
+            }
+            if req.method == "POST" && req.path.contains("/drafts") {
+                return LoopbackResp::json(
+                    200,
+                    serde_json::json!({ "id": "gd-created", "message": { "id": "gdm-created-1" } }),
+                );
+            }
+            LoopbackResp::json(200, serde_json::json!({ "ok": true }))
+        }
+    })
+    .await;
+
+    let tpk = srv.seed_account_and_thread().await;
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ai_auth = srv.ai_auth();
+    let ai_hdrs = [("Authorization", ai_auth.as_str())];
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    // 1. PUT /api/v1/senders/profiles MUST require CSRF for CEO cookie (fails 403 without CSRF, succeeds 200 with CSRF).
+    let r_no_csrf = unix_request(
+        &srv.socket_path,
+        Method::PUT,
+        "/api/v1/senders/profiles",
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ],
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "match_kind": "domain",
+            "match_value": "partner.com",
+            "classification": "vendor",
+            "notes": "Key supplier"
+        })),
+    )
+    .await;
+    assert_eq!(r_no_csrf.status, 403);
+
+    let r_csrf_ok = unix_request(
+        &srv.socket_path,
+        Method::PUT,
+        "/api/v1/senders/profiles",
+        &ceo_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "match_kind": "domain",
+            "match_value": "partner.com",
+            "classification": "vendor",
+            "notes": "Key supplier Bearer tok_secret_123"
+        })),
+    )
+    .await;
+    assert_eq!(r_csrf_ok.status, 200);
+
+    // AI reading sender profile receives scrubbed notes.
+    let r_ai_prof = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        "/api/v1/senders/profiles?account_id=acc-1",
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_ai_prof.status, 200);
+    assert!(!r_ai_prof.text().contains("tok_secret_123"));
+
+    // 2. Multipart upload + AI creates draft + AI patches own draft + CEO patches AI draft.
+    let boundary = "----ebTestBoundary123";
+    let mut mp = Vec::new();
+    mp.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"account_id\"\r\n\r\nacc-1\r\n"
+        )
+        .as_bytes(),
+    );
+    mp.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"quote.txt\"\r\nContent-Type: text/plain\r\n\r\nHELLO_ATT\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let mp_ct = format!("multipart/form-data; boundary={boundary}");
+    let r_up = unix_raw_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts/attachments",
+        &[
+            ("Authorization", ai_auth.as_str()),
+            ("Content-Type", mp_ct.as_str()),
+        ],
+        mp,
+    )
+    .await;
+    assert_eq!(r_up.status, 200, "upload failed: {}", r_up.text());
+    let upload_id = r_up.json()["upload_id"].as_str().unwrap().to_string();
+
+    let r_create_ai = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &ai_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "thread_pk": tpk,
+            "subject": "AI Draft",
+            "to_addrs": ["ops@company.com"],
+            "body_text": "**Hello** team",
+            "body_format": "markdown",
+            "attachment_upload_ids": [upload_id]
+        })),
+    )
+    .await;
+    assert_eq!(r_create_ai.status, 200, "create draft failed: {}", r_create_ai.text());
+    let ai_draft_id = r_create_ai.json()["approval_id"].as_str().unwrap().to_string();
+
+    // AI patches its own pending_ceo draft -> 200 + updates Gmail + links upload.
+    let r_patch_ai = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        &format!("/api/v1/drafts/{ai_draft_id}"),
+        &ai_hdrs,
+        Some(serde_json::json!({ "subject": "AI Draft v2" })),
+    )
+    .await;
+    assert_eq!(r_patch_ai.status, 200);
+    assert_eq!(r_patch_ai.json()["gmail_draft_message_id"], "gdm-patched-2");
+
+    // CEO creates a draft; AI tries to PATCH and dismiss CEO draft -> both 403 Forbidden!
+    let r_create_ceo = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &ceo_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "subject": "CEO Draft",
+            "to_addrs": ["ops@company.com"],
+            "body_text": "CEO owns this"
+        })),
+    )
+    .await;
+    assert_eq!(r_create_ceo.status, 200);
+    let ceo_draft_id = r_create_ceo.json()["approval_id"].as_str().unwrap().to_string();
+
+    let r_ai_steal_patch = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        &format!("/api/v1/drafts/{ceo_draft_id}"),
+        &ai_hdrs,
+        Some(serde_json::json!({ "subject": "Hijacked" })),
+    )
+    .await;
+    assert_eq!(r_ai_steal_patch.status, 403);
+
+    let r_ai_steal_dismiss = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{ceo_draft_id}/dismiss"),
+        &ai_hdrs,
+        Some(serde_json::json!({ "ceo_feedback_note": "no" })),
+    )
+    .await;
+    assert_eq!(r_ai_steal_dismiss.status, 403);
+
+    // Gmail returns 404 during PATCH -> 409 Conflict + status becomes synced_externally!
+    return_404_on_put.store(1, Ordering::SeqCst);
+    let r_patch_404 = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        &format!("/api/v1/drafts/{ai_draft_id}"),
+        &ai_hdrs,
+        Some(serde_json::json!({ "subject": "Gone Upstream" })),
+    )
+    .await;
+    assert_eq!(r_patch_404.status, 409);
+
+    let r_get_ai = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        &format!("/api/v1/drafts/{ai_draft_id}"),
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_get_ai.status, 200);
+    assert_eq!(r_get_ai.json()["status"], "synced_externally");
+
+    // CEO dismisses CEO draft with feedback note -> readable from /api/v1/ops/feedback.
+    let r_dismiss_ceo = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{ceo_draft_id}/dismiss"),
+        &ceo_hdrs,
+        Some(serde_json::json!({ "ceo_feedback_note": "Too verbose" })),
+    )
+    .await;
+    assert_eq!(r_dismiss_ceo.status, 200);
+
+    let r_fb = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/feedback", &ai_hdrs, None).await;
+    assert_eq!(r_fb.status, 200);
+    assert!(r_fb.text().contains("Too verbose"));
+}
+
+#[tokio::test]
+async fn tdd_v43a_06_resolve_url_attachment_download_and_full_freeze_423() {
+    let srv = TestServer::start(|req| async move {
+        if req.method == "GET" && req.path.contains("/threads") && req.query.get("q").map(String::as_str) == Some("FMfcgzToken123") {
+            return LoopbackResp::json(200, serde_json::json!({ "threads": [{ "id": "thr-att" }] }));
+        }
+        if req.method == "GET" && req.path.contains("/attachments/att-dl-1") {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine;
+            return LoopbackResp::json(
+                200,
+                serde_json::json!({ "data": URL_SAFE_NO_PAD.encode(b"<script>untrusted</script>") }),
+            );
+        }
+        LoopbackResp::json(200, serde_json::json!({ "ok": true }))
+    })
+    .await;
+
+    use emailbridge_core::domain::types::{AttachmentMetaInput, ParsedTextMessage, SyncChanges};
+    srv.state
+        .writer
+        .call(|reply| DbWriteCommand::UpsertAccountAuth {
+            account_id: "acc-1".into(),
+            email: "ceo@company.com".into(),
+            vault_ref: "acc-1".into(),
+            oauth_mode: emailbridge_core::domain::types::OAuthMode::WorkspaceInternal,
+            token_issued_at: 1_800_000_000,
+            sync_status: emailbridge_core::domain::types::SyncStatus::Active,
+            reply,
+        })
+        .await
+        .unwrap();
+
+    srv.state
+        .writer
+        .call(|reply| DbWriteCommand::ApplySyncDelta {
+            account_id: "acc-1".into(),
+            new_history_id: "20".into(),
+            changes: SyncChanges {
+                upsert_messages: vec![ParsedTextMessage {
+                    gmail_msg_id: "msg-att".into(),
+                    gmail_thread_id: "thr-att".into(),
+                    rfc_message_id: None,
+                    subject: "OTP 445566 Invoice".into(),
+                    snippet: "See attached".into(),
+                    from_addr: "Vendor <v@vendor.com>".into(),
+                    reply_to_addr: None,
+                    to_addrs: vec!["ceo@company.com".into()],
+                    cc_addrs: vec![],
+                    sent_at: 1_800_000_000,
+                    latest_text: "Invoice attached".into(),
+                    quoted_text: String::new(),
+                    raw_size_bytes: 512,
+                    label_ids: vec!["INBOX".into()],
+                    attachments: vec![AttachmentMetaInput {
+                        gmail_att_id: "att-dl-1".into(),
+                        filename: "invoice.html".into(),
+                        mime_type: "text/html".into(),
+                        size_bytes: 26,
+                        is_inline: false,
+                    }],
+                }],
+                deleted_msg_ids: vec![],
+                label_deltas: vec![],
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+
+    let thr_pk = srv
+        .state
+        .reader
+        .resolve_thread_pk_by_gmail_id("thr-att", Some("acc-1"), None)
+        .unwrap()
+        .unwrap();
+    let att_id = srv.state.reader.get_thread_detail(thr_pk).unwrap().attachments[0].attachment_id;
+
+    let ai_auth = srv.ai_auth();
+    let ai_hdrs = [("Authorization", ai_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    // 1. Resolve `/mail/u/0/#inbox/FMfcgzToken123?account_id=acc-1` -> returns scrubbed ThreadDetailRes.
+    let r_url = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        "/api/v1/threads/by-gmail-url?url=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F%23inbox%2FFMfcgzToken123&account_id=acc-1",
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_url.status, 200);
+    assert_eq!(r_url.json()["thread"]["thread_pk"], thr_pk);
+    assert!(!r_url.text().contains("445566"));
+
+    // 2. Download attachment returns bytes + nosniff + x-untrusted-content=true.
+    let r_dl = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        &format!("/api/v1/attachments/{att_id}/download"),
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_dl.status, 200);
+    assert_eq!(r_dl.header_first("x-content-type-options"), Some("nosniff"));
+    assert_eq!(r_dl.header_first("x-untrusted-content"), Some("true"));
+    assert_eq!(r_dl.text(), "<script>untrusted</script>");
+
+    // 3. FullFreeze blocks AI read routes (`423 Locked`).
+    let r_ks = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/ops/kill-switch",
+        &ceo_hdrs,
+        Some(serde_json::json!({ "mode": "full_freeze" })),
+    )
+    .await;
+    assert_eq!(r_ks.status, 200);
+
+    let r_frozen_url = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        "/api/v1/threads/by-gmail-url?url=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F%23inbox%2FFMfcgzToken123",
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_frozen_url.status, 423);
+
+    let r_frozen_dl = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        &format!("/api/v1/attachments/{att_id}/download"),
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_frozen_dl.status, 423);
+}
+
+#[tokio::test]
+async fn tdd_v43a_07_user_labels_crud_capabilities_and_ai_triage_batch() {
+    let srv = TestServer::start(|req| async move {
+        if req.method == "POST" && req.path.ends_with("/labels") {
+            return LoopbackResp::json(
+                200,
+                serde_json::json!({ "id": "Label_777", "name": "VIP_Clients", "type": "user" }),
+            );
+        }
+        if req.method == "PATCH" && req.path.ends_with("/labels/Label_777") {
+            return LoopbackResp::json(
+                200,
+                serde_json::json!({ "id": "Label_777", "name": "VIP_Priority", "type": "user" }),
+            );
+        }
+        LoopbackResp::json(200, serde_json::json!({ "ok": true }))
+    })
+    .await;
+
+    let tpk = srv.seed_account_and_thread().await;
+    let ai_auth = srv.ai_auth();
+    let ai_hdrs = [("Authorization", ai_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    // 1. Capabilities endpoint returns v4.3b contract.
+    let r_cap = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/capabilities", &ai_hdrs, None).await;
+    assert_eq!(r_cap.status, 200);
+    assert_eq!(r_cap.json()["phase"], "v4.3b");
+    assert_eq!(r_cap.json()["schema_version"], 5);
+    assert_eq!(r_cap.json()["commands"].as_array().unwrap().len(), 32);
+    assert_eq!(r_cap.json()["limits"]["send_policy_enabled"], true);
+    assert_eq!(r_cap.json()["limits"]["account_policy_max_per_hour"], 30);
+    assert_eq!(r_cap.json()["limits"]["chat_confirm_max_per_hour"], 5);
+
+    // 2. Reserved label name rejected 422; system label rename rejected 403; user label create/rename/list succeed.
+    let r_resv = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/accounts/acc-1/labels",
+        &ai_hdrs,
+        Some(serde_json::json!({ "name": "TRASH" })),
+    )
+    .await;
+    assert_eq!(r_resv.status, 422);
+
+    let r_sys = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        "/api/v1/accounts/acc-1/labels/INBOX",
+        &ai_hdrs,
+        Some(serde_json::json!({ "name": "MyInbox" })),
+    )
+    .await;
+    assert_eq!(r_sys.status, 403);
+
+    let r_create_lbl = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/accounts/acc-1/labels",
+        &ai_hdrs,
+        Some(serde_json::json!({ "name": "VIP_Clients" })),
+    )
+    .await;
+    assert_eq!(r_create_lbl.status, 200);
+    assert_eq!(r_create_lbl.json()["gmail_label_id"], "Label_777");
+
+    let r_ren_lbl = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        "/api/v1/accounts/acc-1/labels/Label_777",
+        &ai_hdrs,
+        Some(serde_json::json!({ "name": "VIP_Priority" })),
+    )
+    .await;
+    assert_eq!(r_ren_lbl.status, 200);
+    assert_eq!(r_ren_lbl.json()["name"], "VIP_Priority");
+
+    let r_list_lbl = unix_request(
+        &srv.socket_path,
+        Method::GET,
+        "/api/v1/accounts/acc-1/labels",
+        &ai_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_list_lbl.status, 200);
+    assert!(r_list_lbl.text().contains("VIP_Priority"));
+
+    // 3. Batch AI triage + CEO review + audit-log check.
+    let r_batch = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/threads/ai-triage-batch",
+        &ai_hdrs,
+        Some(serde_json::json!({
+            "items": [{
+                "thread_pk": tpk,
+                "ai_priority": "P1",
+                "proposed_action": "none",
+                "triage_category": "action",
+                "ai_summary": "Needs Q4 quote reply",
+                "ai_rationale": "Partner requested pricing",
+                "ai_confidence": 92
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(r_batch.status, 200);
+    assert_eq!(r_batch.json()["updated"], 1);
+
+    let r_ai_rev_blocked = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/threads/{tpk}/ceo-review"),
+        &ai_hdrs,
+        Some(serde_json::json!({ "status": "approved" })),
+    )
+    .await;
+    assert_eq!(r_ai_rev_blocked.status, 403);
+
+    let r_ceo_rev = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/threads/{tpk}/ceo-review"),
+        &ceo_hdrs,
+        Some(serde_json::json!({ "status": "approved", "feedback_note": "Good triage" })),
+    )
+    .await;
+    assert_eq!(r_ceo_rev.status, 200);
+
+    let r_audit = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/audit-log", &ai_hdrs, None).await;
+    assert_eq!(r_audit.status, 200);
+    assert!(r_audit.text().contains("ai-triage-batch"));
+    assert!(r_audit.text().contains("ceo-review"));
+}
+
+async fn policy_loopback_gmail(
+    req: LoopbackReq,
+    fail_send_503: Arc<std::sync::atomic::AtomicBool>,
+    draft_seq: Arc<AtomicI64>,
+) -> LoopbackResp {
+    if req.method == "POST" && req.path == "/gmail/v1/users/me/drafts/send" {
+        if fail_send_503.load(Ordering::SeqCst) {
+            return LoopbackResp::json(503, serde_json::json!({ "error": "temporary unavailable" }));
+        }
+        let seq = draft_seq.fetch_add(1, Ordering::SeqCst);
+        return LoopbackResp::json(200, serde_json::json!({ "id": format!("sent-v43b-{seq}") }));
+    }
+    if req.method == "POST" && req.path.ends_with("/drafts") {
+        let seq = draft_seq.fetch_add(1, Ordering::SeqCst);
+        return LoopbackResp::json(
+            200,
+            serde_json::json!({
+                "id": format!("gd-v43b-{seq}"),
+                "message": { "id": "gdm-v43b-msg" }
+            }),
+        );
+    }
+    if req.method == "GET" && req.path.contains("/gmail/v1/users/me/drafts/") {
+        return LoopbackResp::json(
+            200,
+            serde_json::json!({
+                "id": "gd-v43b",
+                "message": { "id": "gdm-v43b-msg", "payload": { "headers": [] } }
+            }),
+        );
+    }
+    LoopbackResp::json(200, serde_json::json!({ "ok": true }))
+}
+
+#[tokio::test]
+async fn tdd_v43b_01_capabilities_and_ceo_only_send_policy_crud() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seq = Arc::new(AtomicI64::new(1));
+    let srv = TestServer::start(move |req| {
+        let f = fail.clone();
+        let s = seq.clone();
+        async move { policy_loopback_gmail(req, f, s).await }
+    })
+    .await;
+    srv.seed_account_and_thread().await;
+
+    let bg_auth = srv.ai_background_auth();
+    let int_auth = srv.ai_interactive_auth();
+    let bg_hdrs = [("Authorization", bg_auth.as_str())];
+    let int_hdrs = [("Authorization", int_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    // Both interactive & background tokens can read /active, neither can mutate CEO policy routes (403).
+    let r_act = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/send-policies/active", &bg_hdrs, None).await;
+    assert_eq!(r_act.status, 200);
+    assert_eq!(r_act.json()["chat_confirm_enabled"], false);
+    assert_eq!(r_act.json()["account_max_per_hour"], 30);
+
+    for (hdrs, label) in [(&bg_hdrs, "bg"), (&int_hdrs, "int")] {
+        let r_list_ceo = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/send-policies", hdrs, None).await;
+        assert_eq!(r_list_ceo.status, 403, "{label} must get 403 on CEO list");
+
+        let r_create = unix_request(
+            &srv.socket_path,
+            Method::POST,
+            "/api/v1/ops/send-policies",
+            hdrs,
+            Some(serde_json::json!({
+                "account_id": "acc-1",
+                "rule_kind": "whitelist_domain",
+                "pattern_or_slug": "partner.com"
+            })),
+        )
+        .await;
+        assert_eq!(r_create.status, 403, "{label} must get 403 on policy create");
+
+        let r_toggle = unix_request(
+            &srv.socket_path,
+            Method::PUT,
+            "/api/v1/ops/send-policies/chat-confirm",
+            hdrs,
+            Some(serde_json::json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(r_toggle.status, 403, "{label} must get 403 on chat-confirm toggle");
+    }
+
+    // CEO creates whitelist_domain rule -> defaults to max_per_hour = 30.
+    let r_ceo_create = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/ops/send-policies",
+        &ceo_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "rule_kind": "whitelist_domain",
+            "pattern_or_slug": "partner.com"
+        })),
+    )
+    .await;
+    assert_eq!(r_ceo_create.status, 200, "{}", r_ceo_create.text());
+    let rule_id = r_ceo_create.json()["rule_id"].as_str().unwrap().to_string();
+    assert_eq!(r_ceo_create.json()["max_per_hour"], 30);
+    assert_eq!(r_ceo_create.json()["enabled"], true);
+
+    // AI tries PATCH & DELETE on rule -> 403.
+    let r_ai_patch = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        &format!("/api/v1/ops/send-policies/{rule_id}"),
+        &int_hdrs,
+        Some(serde_json::json!({ "max_per_hour": 100 })),
+    )
+    .await;
+    assert_eq!(r_ai_patch.status, 403);
+
+    let r_ai_del = unix_request(
+        &srv.socket_path,
+        Method::DELETE,
+        &format!("/api/v1/ops/send-policies/{rule_id}"),
+        &int_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_ai_del.status, 403);
+
+    // CEO can patch and delete rule.
+    let r_ceo_patch = unix_request(
+        &srv.socket_path,
+        Method::PATCH,
+        &format!("/api/v1/ops/send-policies/{rule_id}"),
+        &ceo_hdrs,
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(r_ceo_patch.status, 200);
+    assert_eq!(r_ceo_patch.json()["enabled"], false);
+
+    let r_ceo_del = unix_request(
+        &srv.socket_path,
+        Method::DELETE,
+        &format!("/api/v1/ops/send-policies/{rule_id}"),
+        &ceo_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_ceo_del.status, 200);
+}
+
+#[tokio::test]
+async fn tdd_v43b_02_scheduled_profile_recipient_lock_and_cycle_dedup() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seq = Arc::new(AtomicI64::new(1));
+    let srv = TestServer::start(move |req| {
+        let f = fail.clone();
+        let s = seq.clone();
+        async move { policy_loopback_gmail(req, f, s).await }
+    })
+    .await;
+    srv.seed_account_and_thread().await;
+
+    let bg_auth = srv.ai_background_auth();
+    let bg_hdrs = [("Authorization", bg_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    let r_rule = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/ops/send-policies",
+        &ceo_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "rule_kind": "scheduled_profile",
+            "pattern_or_slug": "weekly-accounting",
+            "locked_to": ["billing@partner.com"]
+        })),
+    )
+    .await;
+    assert_eq!(r_rule.status, 200);
+    let rule_id = r_rule.json()["rule_id"].as_str().unwrap().to_string();
+
+    // Draft with wrong recipient set -> 403 policy_requires_ceo_web.
+    let r_bad = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Weekly Report",
+            "to_addrs": ["other@evil.com"],
+            "body_text": "Report body"
+        })),
+    )
+    .await;
+    assert_eq!(r_bad.status, 200);
+    let bad_id = r_bad.json()["approval_id"].as_str().unwrap().to_string();
+
+    let r_send_bad = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{bad_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "scheduled_profile",
+            "rule_id": rule_id,
+            "cycle_key": "2026-W50"
+        })),
+    )
+    .await;
+    assert_eq!(r_send_bad.status, 403);
+    assert!(r_send_bad.text().contains("policy_requires_ceo_web"));
+
+    // Matching recipient succeeds on first attempt for cycle 2026-W50, duplicate cycle fails 409!
+    for i in 0..2 {
+        let r_ok = unix_request(
+            &srv.socket_path,
+            Method::POST,
+            "/api/v1/drafts",
+            &bg_hdrs,
+            Some(serde_json::json!({
+                "account_id": "acc-1",
+                "draft_kind": "new_or_reply",
+                "subject": format!("Weekly Report #{i}"),
+                "to_addrs": ["Billing <billing@partner.com>"],
+                "body_text": "Report body"
+            })),
+        )
+        .await;
+        assert_eq!(r_ok.status, 200);
+        let did = r_ok.json()["approval_id"].as_str().unwrap().to_string();
+
+        let r_send = unix_request(
+            &srv.socket_path,
+            Method::POST,
+            &format!("/api/v1/drafts/{did}/policy-send"),
+            &bg_hdrs,
+            Some(serde_json::json!({
+                "policy_route": "scheduled_profile",
+                "rule_id": rule_id,
+                "cycle_key": "2026-W50"
+            })),
+        )
+        .await;
+        if i == 0 {
+            assert_eq!(r_send.status, 200, "{}", r_send.text());
+        } else {
+            assert_eq!(r_send.status, 409, "duplicate cycle_key must return 409: {}", r_send.text());
+        }
+    }
+}
+
+#[tokio::test]
+async fn tdd_v43b_03_whitelist_anti_spoof_exact_domain_and_hourly_caps() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seq = Arc::new(AtomicI64::new(1));
+    let srv = TestServer::start(move |req| {
+        let f = fail.clone();
+        let s = seq.clone();
+        async move { policy_loopback_gmail(req, f, s).await }
+    })
+    .await;
+    srv.seed_account_and_thread().await;
+
+    let bg_auth = srv.ai_background_auth();
+    let bg_hdrs = [("Authorization", bg_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    let r_rule = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/ops/send-policies",
+        &ceo_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "rule_kind": "whitelist_domain",
+            "pattern_or_slug": "partner.com",
+            "max_per_hour": 1
+        })),
+    )
+    .await;
+    assert_eq!(r_rule.status, 200);
+
+    // Subdomain must NOT match exact domain whitelist_domain='partner.com'.
+    let r_sub = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Sub",
+            "to_addrs": ["user@sub.partner.com"],
+            "body_text": "Hi"
+        })),
+    )
+    .await;
+    assert_eq!(r_sub.status, 200);
+    assert_eq!(r_sub.json()["policy_eligibility"]["whitelist_eligible"], false);
+    let sub_id = r_sub.json()["approval_id"].as_str().unwrap().to_string();
+
+    let r_send_sub = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{sub_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({ "policy_route": "whitelist" })),
+    )
+    .await;
+    assert_eq!(r_send_sub.status, 403);
+    assert!(r_send_sub.text().contains("policy_requires_ceo_web"));
+
+    // Display-name spoof ("boss@partner.com" <attacker@evil.com>) must fail strict RFC 5322 parsing.
+    let r_spoof = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Spoof",
+            "to_addrs": ["\"boss@partner.com\" <attacker@evil.com>"],
+            "body_text": "Hi"
+        })),
+    )
+    .await;
+    assert_eq!(r_spoof.status, 200);
+    let spoof_id = r_spoof.json()["approval_id"].as_str().unwrap().to_string();
+    let r_send_spoof = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{spoof_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({ "policy_route": "whitelist" })),
+    )
+    .await;
+    assert_eq!(r_send_spoof.status, 422);
+
+    // Exact domain match works on 1st send, 2nd hits rule max_per_hour=1 (429).
+    let r_ok1 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Allowed #1",
+            "to_addrs": ["Alice <alice@partner.com>"],
+            "body_text": "Hello Alice"
+        })),
+    )
+    .await;
+    assert_eq!(r_ok1.status, 200);
+    assert_eq!(r_ok1.json()["policy_eligibility"]["whitelist_eligible"], true);
+    let ok1_id = r_ok1.json()["approval_id"].as_str().unwrap().to_string();
+
+    let r_send_ok1 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{ok1_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({ "policy_route": "whitelist" })),
+    )
+    .await;
+    assert_eq!(r_send_ok1.status, 200, "{}", r_send_ok1.text());
+
+    let r_ok2 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Allowed #2",
+            "to_addrs": ["alice@partner.com"],
+            "body_text": "Rate limited"
+        })),
+    )
+    .await;
+    let ok2_id = r_ok2.json()["approval_id"].as_str().unwrap().to_string();
+    let r_send_ok2 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{ok2_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({ "policy_route": "whitelist" })),
+    )
+    .await;
+    assert_eq!(r_send_ok2.status, 429);
+
+    // sec-digest displays [AUTO_SENT].
+    let r_dig = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/sec-digest", &bg_hdrs, None).await;
+    assert_eq!(r_dig.status, 200);
+    assert!(r_dig.text().contains("[AUTO_SENT]"));
+}
+
+#[tokio::test]
+async fn tdd_v43b_04_dual_token_isolation_and_chat_confirm_standard() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seq = Arc::new(AtomicI64::new(1));
+    let srv = TestServer::start(move |req| {
+        let f = fail.clone();
+        let s = seq.clone();
+        async move { policy_loopback_gmail(req, f, s).await }
+    })
+    .await;
+    srv.seed_account_and_thread().await;
+
+    let bg_auth = srv.ai_background_auth();
+    let int_auth = srv.ai_interactive_auth();
+    let bg_hdrs = [("Authorization", bg_auth.as_str())];
+    let int_hdrs = [("Authorization", int_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    let r_draft = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &int_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Chat Confirm Draft",
+            "to_addrs": ["customer@external.org"],
+            "body_text": "Interactive send"
+        })),
+    )
+    .await;
+    assert_eq!(r_draft.status, 200);
+    let did = r_draft.json()["approval_id"].as_str().unwrap().to_string();
+    let sha = r_draft.json()["content_sha256"].as_str().unwrap().to_string();
+
+    // 1. Background / legacy token ALWAYS gets 403 non_interactive_denied on chat_confirm_standard.
+    let r_bg_try = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{did}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "chat_confirm_standard",
+            "expected_content_sha256": sha
+        })),
+    )
+    .await;
+    assert_eq!(r_bg_try.status, 403);
+    assert!(r_bg_try.text().contains("non_interactive_denied"));
+
+    // 2. Interactive token blocked while chat_confirm_enabled=false (403).
+    let r_dis = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{did}/policy-send"),
+        &int_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "chat_confirm_standard",
+            "expected_content_sha256": sha
+        })),
+    )
+    .await;
+    assert_eq!(r_dis.status, 403);
+
+    // 3. CEO enables chat_confirm_standard.
+    let r_en = unix_request(
+        &srv.socket_path,
+        Method::PUT,
+        "/api/v1/ops/send-policies/chat-confirm",
+        &ceo_hdrs,
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(r_en.status, 200);
+
+    // 4. Within < 3s cooldown -> 409 Conflict; wrong sha256 -> 409 Conflict.
+    let r_cool = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{did}/policy-send"),
+        &int_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "chat_confirm_standard",
+            "expected_content_sha256": sha
+        })),
+    )
+    .await;
+    assert_eq!(r_cool.status, 409);
+
+    srv.clock.fetch_add(4, Ordering::SeqCst);
+
+    let r_bad_sha = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{did}/policy-send"),
+        &int_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "chat_confirm_standard",
+            "expected_content_sha256": "deadbeef"
+        })),
+    )
+    .await;
+    assert_eq!(r_bad_sha.status, 409);
+
+    // 5. policy-check shows chat_confirm_eligible=true, then interactive send succeeds (200).
+    let r_chk = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{did}/policy-check"),
+        &int_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(r_chk.status, 200);
+    assert_eq!(r_chk.json()["eligibility"]["chat_confirm_eligible"], true);
+
+    let r_ok = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{did}/policy-send"),
+        &int_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "chat_confirm_standard",
+            "expected_content_sha256": sha
+        })),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "{}", r_ok.text());
+
+    // 6. Confirm 5/h cap blocks the 6th chat_confirm_standard send with 429.
+    for idx in 2..=6 {
+        let rd = unix_request(
+            &srv.socket_path,
+            Method::POST,
+            "/api/v1/drafts",
+            &int_hdrs,
+            Some(serde_json::json!({
+                "account_id": "acc-1",
+                "draft_kind": "new_or_reply",
+                "subject": format!("Cap #{idx}"),
+                "to_addrs": ["customer@external.org"],
+                "body_text": "Cap test"
+            })),
+        )
+        .await;
+        assert_eq!(rd.status, 200);
+        let id_i = rd.json()["approval_id"].as_str().unwrap().to_string();
+        let sha_i = rd.json()["content_sha256"].as_str().unwrap().to_string();
+        srv.clock.fetch_add(4, Ordering::SeqCst);
+        let rs = unix_request(
+            &srv.socket_path,
+            Method::POST,
+            &format!("/api/v1/drafts/{id_i}/policy-send"),
+            &int_hdrs,
+            Some(serde_json::json!({
+                "policy_route": "chat_confirm_standard",
+                "expected_content_sha256": sha_i
+            })),
+        )
+        .await;
+        if idx <= 5 {
+            assert_eq!(rs.status, 200, "send #{idx} should succeed: {}", rs.text());
+        } else {
+            assert_eq!(rs.status, 429, "6th chat_confirm_standard send must hit 5/h cap");
+        }
+    }
+}
+
+#[tokio::test]
+async fn tdd_v43b_05_policy_uncertain_cycle_lock_and_sec_digest_tag() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let seq = Arc::new(AtomicI64::new(1));
+    let fail_cl = fail.clone();
+    let srv = TestServer::start(move |req| {
+        let f = fail_cl.clone();
+        let s = seq.clone();
+        async move { policy_loopback_gmail(req, f, s).await }
+    })
+    .await;
+    srv.seed_account_and_thread().await;
+
+    let bg_auth = srv.ai_background_auth();
+    let bg_hdrs = [("Authorization", bg_auth.as_str())];
+    let (cookie, csrf) = srv.login_ceo().await;
+    let ceo_hdrs = [
+        ("Cookie", cookie.as_str()),
+        ("Tailscale-User-Login", srv.ceo_user.as_str()),
+        ("X-CSRF-Token", csrf.as_str()),
+    ];
+
+    let r_rule = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/ops/send-policies",
+        &ceo_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "rule_kind": "scheduled_profile",
+            "pattern_or_slug": "invoice-cycle",
+            "locked_to": ["ap@partner.com"]
+        })),
+    )
+    .await;
+    let rule_id = r_rule.json()["rule_id"].as_str().unwrap().to_string();
+
+    let r_d1 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Invoice Cycle",
+            "to_addrs": ["ap@partner.com"],
+            "body_text": "Invoice"
+        })),
+    )
+    .await;
+    let d1_id = r_d1.json()["approval_id"].as_str().unwrap().to_string();
+
+    // First send hits 503 -> recorded as 'uncertain'.
+    let r_s1 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{d1_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "scheduled_profile",
+            "rule_id": rule_id,
+            "cycle_key": "2026-12"
+        })),
+    )
+    .await;
+    assert_eq!(r_s1.status, 503);
+
+    // Second draft with same cycle_key must still be blocked (409) because 'uncertain' holds idx_policy_cycle_dedup!
+    fail.store(false, Ordering::SeqCst);
+    let r_d2 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        "/api/v1/drafts",
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "account_id": "acc-1",
+            "draft_kind": "new_or_reply",
+            "subject": "Invoice Retry",
+            "to_addrs": ["ap@partner.com"],
+            "body_text": "Retry"
+        })),
+    )
+    .await;
+    let d2_id = r_d2.json()["approval_id"].as_str().unwrap().to_string();
+    let r_s2 = unix_request(
+        &srv.socket_path,
+        Method::POST,
+        &format!("/api/v1/drafts/{d2_id}/policy-send"),
+        &bg_hdrs,
+        Some(serde_json::json!({
+            "policy_route": "scheduled_profile",
+            "rule_id": rule_id,
+            "cycle_key": "2026-12"
+        })),
+    )
+    .await;
+    assert_eq!(r_s2.status, 409, "uncertain cycle must block retry: {}", r_s2.text());
+
+    let r_dig = unix_request(&srv.socket_path, Method::GET, "/api/v1/ops/sec-digest", &bg_hdrs, None).await;
+    assert_eq!(r_dig.status, 200);
+    assert!(r_dig.text().contains("[AUTO_UNCERTAIN]"));
 }

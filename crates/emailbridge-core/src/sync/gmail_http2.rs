@@ -1,14 +1,15 @@
 use crate::domain::mime_text::{
-    parse_gmail_full_json, parse_gmail_metadata_json, validate_draft_headers,
+    build_rich_rfc2822_message, parse_gmail_full_json, parse_gmail_metadata_json,
     MAX_GMAIL_FULL_JSON_BYTES,
 };
 use crate::domain::types::{
-    AccountProfile, DraftPayload, HistoryPage, LabelType, MessageIdPage, MsgLabelDelta,
-    ParsedTextMessage, PendingOpKind, PendingOperation, RemoteDraft, RemoteLabel, TransportError,
+    AccountProfile, DraftBodyFormat, DraftPayload, HistoryPage, LabelType, MessageIdPage,
+    MsgLabelDelta, ParsedTextMessage, PendingOpKind, PendingOperation, RemoteDraft, RemoteLabel,
+    TransportError,
 };
 use crate::sync::transport::MailTransport;
 use async_trait::async_trait;
-use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use governor::clock::DefaultClock;
 use governor::state::{InMemoryState, NotKeyed};
@@ -222,6 +223,21 @@ impl GmailHttp2Transport {
         body: Option<serde_json::Value>,
         quota_units: u32,
     ) -> Result<Response, TransportError> {
+        self.send_request_inner(account_id, token, method, url, body, None, quota_units)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_inner(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        method: Method,
+        url: &str,
+        json_body: Option<serde_json::Value>,
+        raw_mime_body: Option<Vec<u8>>,
+        quota_units: u32,
+    ) -> Result<Response, TransportError> {
         self.check_circuit(account_id)?;
 
         let acc_sem = self.account_semaphore(account_id);
@@ -241,8 +257,12 @@ impl GmailHttp2Transport {
             .client
             .request(method, url)
             .bearer_auth(token.expose_secret());
-        if let Some(json_body) = body {
-            req = req.json(&json_body);
+        if let Some(raw_bytes) = raw_mime_body {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "message/rfc822")
+                .body(raw_bytes);
+        } else if let Some(json_val) = json_body {
+            req = req.json(&json_val);
         }
 
         let resp = match req.send().await {
@@ -693,27 +713,78 @@ impl MailTransport for GmailHttp2Transport {
         Ok(Some(parsed))
     }
 
+    async fn get_draft_minimal(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        draft_id: &str,
+    ) -> Result<Option<RemoteDraft>, TransportError> {
+        let encoded_id = encode_path_segment(draft_id);
+        let url = format!(
+            "{}/gmail/v1/users/me/drafts/{}?format=minimal",
+            self.api_base_url, encoded_id
+        );
+        let resp = self
+            .send_request(account_id, token, Method::GET, &url, None, 20)
+            .await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = self.check_error_status(resp, false).await?;
+        let bytes = read_bounded_bytes_strict(resp, MAX_GMAIL_FULL_JSON_BYTES).await?;
+        let parsed = parse_gmail_draft_json(&bytes)?;
+        Ok(Some(parsed))
+    }
+
     async fn create_draft(
         &self,
         account_id: &str,
         token: &SecretString,
         req: &DraftPayload,
     ) -> Result<RemoteDraft, TransportError> {
-        let raw_rfc2822 = build_rfc2822_message(req)?;
-        let encoded_raw = URL_SAFE_NO_PAD.encode(raw_rfc2822.as_bytes());
-        let mut message_obj = serde_json::Map::new();
-        message_obj.insert("raw".to_string(), serde_json::Value::String(encoded_raw));
-        if let Some(ref tid) = req.thread_id {
-            if !tid.trim().is_empty() {
-                message_obj.insert("threadId".to_string(), serde_json::Value::String(tid.clone()));
-            }
-        }
-        let body = serde_json::json!({ "message": message_obj });
-        let url = format!("{}/gmail/v1/users/me/drafts", self.api_base_url);
+        let raw_mime = build_rich_rfc2822_message(req, &[])
+            .map_err(|e| TransportError::BadRequest400(e.to_string()))?;
+        self.create_draft_mime(account_id, token, req, &raw_mime).await
+    }
 
-        let resp = self
-            .send_request(account_id, token, Method::POST, &url, Some(body), 10)
-            .await?;
+    async fn create_draft_mime(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        req: &DraftPayload,
+        raw_rfc2822: &[u8],
+    ) -> Result<RemoteDraft, TransportError> {
+        let use_media_upload = !req.attachments.is_empty() || raw_rfc2822.len() > 1_048_576;
+        let resp = if use_media_upload {
+            let url = format!(
+                "{}/upload/gmail/v1/users/me/drafts?uploadType=media",
+                self.api_base_url
+            );
+            self.send_request_inner(
+                account_id,
+                token,
+                Method::POST,
+                &url,
+                None,
+                Some(raw_rfc2822.to_vec()),
+                10,
+            )
+            .await?
+        } else {
+            let encoded_raw = URL_SAFE_NO_PAD.encode(raw_rfc2822);
+            let mut message_obj = serde_json::Map::new();
+            message_obj.insert("raw".to_string(), serde_json::Value::String(encoded_raw));
+            if let Some(ref tid) = req.thread_id {
+                if !tid.trim().is_empty() {
+                    message_obj
+                        .insert("threadId".to_string(), serde_json::Value::String(tid.clone()));
+                }
+            }
+            let body = serde_json::json!({ "message": message_obj });
+            let url = format!("{}/gmail/v1/users/me/drafts", self.api_base_url);
+            self.send_request(account_id, token, Method::POST, &url, Some(body), 10)
+                .await?
+        };
         let resp = self.check_error_status(resp, false).await?;
         let bytes = read_bounded_bytes_strict(resp, MAX_GMAIL_FULL_JSON_BYTES).await?;
         parse_created_or_updated_draft(&bytes, req)
@@ -726,25 +797,55 @@ impl MailTransport for GmailHttp2Transport {
         draft_id: &str,
         req: &DraftPayload,
     ) -> Result<RemoteDraft, TransportError> {
-        let raw_rfc2822 = build_rfc2822_message(req)?;
-        let encoded_raw = URL_SAFE_NO_PAD.encode(raw_rfc2822.as_bytes());
-        let mut message_obj = serde_json::Map::new();
-        message_obj.insert("raw".to_string(), serde_json::Value::String(encoded_raw));
-        if let Some(ref tid) = req.thread_id {
-            if !tid.trim().is_empty() {
-                message_obj.insert("threadId".to_string(), serde_json::Value::String(tid.clone()));
-            }
-        }
-        let body = serde_json::json!({ "message": message_obj });
-        let encoded_id = encode_path_segment(draft_id);
-        let url = format!(
-            "{}/gmail/v1/users/me/drafts/{}",
-            self.api_base_url, encoded_id
-        );
+        let raw_mime = build_rich_rfc2822_message(req, &[])
+            .map_err(|e| TransportError::BadRequest400(e.to_string()))?;
+        self.update_draft_mime(account_id, token, draft_id, req, &raw_mime)
+            .await
+    }
 
-        let resp = self
-            .send_request(account_id, token, Method::PUT, &url, Some(body), 10)
-            .await?;
+    async fn update_draft_mime(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        draft_id: &str,
+        req: &DraftPayload,
+        raw_rfc2822: &[u8],
+    ) -> Result<RemoteDraft, TransportError> {
+        let encoded_id = encode_path_segment(draft_id);
+        let use_media_upload = !req.attachments.is_empty() || raw_rfc2822.len() > 1_048_576;
+        let resp = if use_media_upload {
+            let url = format!(
+                "{}/upload/gmail/v1/users/me/drafts/{}?uploadType=media",
+                self.api_base_url, encoded_id
+            );
+            self.send_request_inner(
+                account_id,
+                token,
+                Method::PUT,
+                &url,
+                None,
+                Some(raw_rfc2822.to_vec()),
+                10,
+            )
+            .await?
+        } else {
+            let encoded_raw = URL_SAFE_NO_PAD.encode(raw_rfc2822);
+            let mut message_obj = serde_json::Map::new();
+            message_obj.insert("raw".to_string(), serde_json::Value::String(encoded_raw));
+            if let Some(ref tid) = req.thread_id {
+                if !tid.trim().is_empty() {
+                    message_obj
+                        .insert("threadId".to_string(), serde_json::Value::String(tid.clone()));
+                }
+            }
+            let body = serde_json::json!({ "message": message_obj });
+            let url = format!(
+                "{}/gmail/v1/users/me/drafts/{}",
+                self.api_base_url, encoded_id
+            );
+            self.send_request(account_id, token, Method::PUT, &url, Some(body), 10)
+                .await?
+        };
         let resp = self.check_error_status(resp, false).await?;
         let bytes = read_bounded_bytes_strict(resp, MAX_GMAIL_FULL_JSON_BYTES).await?;
         parse_created_or_updated_draft(&bytes, req)
@@ -771,6 +872,120 @@ impl MailTransport for GmailHttp2Transport {
             ));
         }
         Ok(parsed.id)
+    }
+
+    async fn fetch_attachment_bytes(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        gmail_msg_id: &str,
+        gmail_att_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, TransportError> {
+        let enc_msg = encode_path_segment(gmail_msg_id);
+        let enc_att = encode_path_segment(gmail_att_id);
+        let url = format!(
+            "{}/gmail/v1/users/me/messages/{}/attachments/{}",
+            self.api_base_url, enc_msg, enc_att
+        );
+        let resp = self
+            .send_request(account_id, token, Method::GET, &url, None, 20)
+            .await?;
+        let resp = self.check_error_status(resp, false).await?;
+        // Base64 encoding adds ~34% overhead plus small JSON envelope.
+        let json_cap = max_bytes.saturating_mul(2).saturating_add(4096);
+        let bytes = read_bounded_bytes_strict(resp, json_cap).await?;
+        let parsed: GmailAttachmentBodyJson = serde_json::from_slice(&bytes).map_err(|e| {
+            TransportError::BadRequest400(format!("parse attachment json: {e}"))
+        })?;
+        let cleaned: String = parsed
+            .data
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '=')
+            .collect();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(cleaned.as_bytes())
+            .map_err(|e| TransportError::BadRequest400(format!("decode attachment base64: {e}")))?;
+        if decoded.len() > max_bytes {
+            return Err(TransportError::BadRequest400(format!(
+                "attachment {} bytes exceeds limit {}",
+                decoded.len(),
+                max_bytes
+            )));
+        }
+        Ok(decoded)
+    }
+
+    async fn create_user_label(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        name: &str,
+    ) -> Result<RemoteLabel, TransportError> {
+        let url = format!("{}/gmail/v1/users/me/labels", self.api_base_url);
+        let body = serde_json::json!({
+            "name": name,
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show"
+        });
+        let resp = self
+            .send_request(account_id, token, Method::POST, &url, Some(body), 10)
+            .await?;
+        let resp = self.check_error_status(resp, false).await?;
+        let bytes = read_bounded_bytes_strict(resp, MAX_GMAIL_FULL_JSON_BYTES).await?;
+        let parsed: GmailLabelJson = serde_json::from_slice(&bytes)
+            .map_err(|e| TransportError::BadRequest400(format!("parse created label json: {e}")))?;
+        Ok(RemoteLabel {
+            gmail_label_id: parsed.id,
+            name: parsed.name,
+            label_type: LabelType::User,
+        })
+    }
+
+    async fn rename_user_label(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        gmail_label_id: &str,
+        new_name: &str,
+    ) -> Result<RemoteLabel, TransportError> {
+        let enc_id = encode_path_segment(gmail_label_id);
+        let url = format!("{}/gmail/v1/users/me/labels/{}", self.api_base_url, enc_id);
+        let body = serde_json::json!({ "name": new_name });
+        let resp = self
+            .send_request(account_id, token, Method::PATCH, &url, Some(body), 10)
+            .await?;
+        let resp = self.check_error_status(resp, false).await?;
+        let bytes = read_bounded_bytes_strict(resp, MAX_GMAIL_FULL_JSON_BYTES).await?;
+        let parsed: GmailLabelJson = serde_json::from_slice(&bytes)
+            .map_err(|e| TransportError::BadRequest400(format!("parse renamed label json: {e}")))?;
+        Ok(RemoteLabel {
+            gmail_label_id: parsed.id,
+            name: parsed.name,
+            label_type: LabelType::User,
+        })
+    }
+
+    async fn lookup_thread_by_web_token(
+        &self,
+        account_id: &str,
+        token: &SecretString,
+        web_token: &str,
+    ) -> Result<Option<String>, TransportError> {
+        let q_param: String = url::form_urlencoded::byte_serialize(web_token.as_bytes()).collect();
+        let url = format!(
+            "{}/gmail/v1/users/me/threads?q={}&maxResults=1",
+            self.api_base_url, q_param
+        );
+        let resp = self
+            .send_request(account_id, token, Method::GET, &url, None, 10)
+            .await?;
+        let resp = self.check_error_status(resp, false).await?;
+        let bytes = read_bounded_bytes_strict(resp, MAX_GMAIL_FULL_JSON_BYTES).await?;
+        let parsed: GmailThreadsListJson = serde_json::from_slice(&bytes)
+            .map_err(|e| TransportError::BadRequest400(format!("parse thread search json: {e}")))?;
+        Ok(parsed.threads.into_iter().next().map(|t| t.id))
     }
 }
 
@@ -842,51 +1057,6 @@ async fn read_bounded_bytes_strict(
     Ok(out)
 }
 
-fn build_rfc2822_message(req: &DraftPayload) -> Result<String, TransportError> {
-    validate_draft_headers(&req.subject, &req.to_addrs, &req.cc_addrs)
-        .map_err(|e| TransportError::BadRequest400(e.to_string()))?;
-    if let Some(ref reply_id) = req.in_reply_to {
-        if reply_id.contains('\r') || reply_id.contains('\n') || reply_id.contains('\0') {
-            return Err(TransportError::BadRequest400(
-                "in_reply_to contains forbidden control characters".to_string(),
-            ));
-        }
-    }
-
-    let mut lines = Vec::new();
-    if !req.to_addrs.is_empty() {
-        lines.push(format!("To: {}", req.to_addrs.join(", ")));
-    }
-    if !req.cc_addrs.is_empty() {
-        lines.push(format!("Cc: {}", req.cc_addrs.join(", ")));
-    }
-    lines.push(format!(
-        "Subject: {}",
-        encode_rfc2047_if_non_ascii(&req.subject)
-    ));
-    if let Some(ref reply_id) = req.in_reply_to {
-        let trimmed = reply_id.trim();
-        if !trimmed.is_empty() {
-            lines.push(format!("In-Reply-To: {trimmed}"));
-            lines.push(format!("References: {trimmed}"));
-        }
-    }
-    lines.push("MIME-Version: 1.0".to_string());
-    lines.push("Content-Type: text/plain; charset=\"UTF-8\"".to_string());
-    lines.push("Content-Transfer-Encoding: base64".to_string());
-    lines.push(String::new());
-    lines.push(BASE64_STD.encode(req.body_text.as_bytes()));
-    Ok(lines.join("\r\n"))
-}
-
-fn encode_rfc2047_if_non_ascii(value: &str) -> String {
-    if value.is_ascii() {
-        value.to_string()
-    } else {
-        format!("=?UTF-8?B?{}?=", BASE64_STD.encode(value.as_bytes()))
-    }
-}
-
 fn parse_created_or_updated_draft(
     bytes: &[u8],
     req: &DraftPayload,
@@ -903,6 +1073,8 @@ fn parse_created_or_updated_draft(
             to_addrs: req.to_addrs.clone(),
             cc_addrs: req.cc_addrs.clone(),
             body_text: req.body_text.clone(),
+            body_format: req.body_format,
+            body_html: req.body_html.clone(),
         })
     }
 }
@@ -939,6 +1111,8 @@ fn extract_remote_draft_from_struct(raw: GmailDraftJson) -> Result<RemoteDraft, 
         to_addrs,
         cc_addrs,
         body_text: plain_parts.join("\n"),
+        body_format: DraftBodyFormat::Plain,
+        body_html: None,
     })
 }
 
@@ -1107,4 +1281,15 @@ struct GmailDraftBody {
 #[derive(Debug, Deserialize)]
 struct GmailSentMessageJson {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GmailAttachmentBodyJson {
+    data: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GmailThreadsListJson {
+    #[serde(default)]
+    threads: Vec<GmailMsgRefJson>,
 }

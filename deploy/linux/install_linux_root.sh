@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent root setup script for EmailBridge v4.2.0 on Ubuntu/Debian Linux.
+# Idempotent root setup script for EmailBridge v4.3.0 on Ubuntu/Debian Linux.
 # Review carefully before running with sudo. Contains zero hardcoded secrets.
 set -euo pipefail
 
@@ -8,6 +8,7 @@ BIN_PATH="/usr/local/bin/emailbridge"
 ETC_DIR="/etc/emailbridge"
 DATA_DIR="/var/lib/emailbridge"
 STAGE_DIR="${DATA_DIR}/.backup_stage"
+UPLOADS_DIR="${DATA_DIR}/.draft_uploads"
 BACKUP_DIR="/var/backups/emailbridge"
 SYSTEMD_DIR="/etc/systemd/system"
 SERVICE_USER="emailbridge"
@@ -36,6 +37,7 @@ fi
 install -d -o root -g "${SERVICE_GROUP}" -m 0750 "${ETC_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 0700 "${DATA_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 0700 "${STAGE_DIR}"
+install -d -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 0700 "${UPLOADS_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 0700 "${BACKUP_DIR}"
 
 if [[ -f "${SCRIPT_DIR}/emailbridge" ]]; then
@@ -66,7 +68,7 @@ systemctl daemon-reload
 
 if [[ -f "${ETC_DIR}/master.key" && -f "${DATA_DIR}/credential_vault.enc" ]]; then
   chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}"
-  chmod 0700 "${DATA_DIR}" "${DATA_DIR}/.backup_stage"
+  chmod 0700 "${DATA_DIR}" "${DATA_DIR}/.backup_stage" "${UPLOADS_DIR}"
   chmod 0600 "${DATA_DIR}/credential_vault.enc"
   systemctl enable --now emailbridge.service emailbridge-backup.timer
   echo "ok: emailbridge.service and emailbridge-backup.timer enabled and active"
@@ -83,7 +85,7 @@ next steps (secrets not yet initialized):
      unset EMAILBRIDGE_CEO_PASSPHRASE GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
   2. Set ownership & permissions BEFORE starting service:
      sudo chown -R emailbridge:tailscale /var/lib/emailbridge
-     sudo chmod 0700 /var/lib/emailbridge /var/lib/emailbridge/.backup_stage
+     sudo chmod 0700 /var/lib/emailbridge /var/lib/emailbridge/.backup_stage /var/lib/emailbridge/.draft_uploads
      sudo chmod 0600 /var/lib/emailbridge/credential_vault.enc
      sudo chown root:root /etc/emailbridge/master.key && sudo chmod 0400 /etc/emailbridge/master.key
   3. Enable & start: sudo systemctl enable --now emailbridge.service emailbridge-backup.timer

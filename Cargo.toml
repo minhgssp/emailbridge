@@ -3,11 +3,8 @@ members = ["crates/emailbridge-core", "crates/emailbridge-server"]
 resolver = "2"
 
 [workspace.package]
-version = "4.2.0"
+version = "4.3.0"
 edition = "2021"
-license = "MIT"
-repository = "https://github.com/minhgssp/emailbridge"
-description = "Zero-Trust Local Gmail SQLite Bridge Daemon, Bulk Triage UI, and AI Agent Skill"
 
 [workspace.dependencies]
 tokio = { version = "=1.54.1", features = ["full"] }
@@ -34,3 +31,5 @@ regex = "=1.13.2"
 url = "=2.5.9"
 rand = "=0.8.8"
 percent-encoding = "2"
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+ammonia = "4"

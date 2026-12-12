@@ -1,5 +1,6 @@
 use crate::domain::types::{
-    DraftApprovalDto, MessageTextDto, ThreadDetailRes, ThreadSummaryDto,
+    AgentActionLogDto, DraftApprovalDto, FeedbackItemDto, MessageTextDto, SenderProfileDto,
+    ThreadDetailRes, ThreadSummaryDto,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -61,6 +62,15 @@ impl SecretScrubber {
     pub fn scrub_thread_summary(summary: &mut ThreadSummaryDto) {
         summary.subject = Self::scrub_text(&summary.subject);
         summary.snippet = Self::scrub_text(&summary.snippet);
+        if let Some(ref mut s) = summary.ai_summary {
+            *s = Self::scrub_text(s);
+        }
+        if let Some(ref mut r) = summary.ai_rationale {
+            *r = Self::scrub_text(r);
+        }
+        if let Some(ref mut n) = summary.ceo_feedback_note {
+            *n = Self::scrub_text(n);
+        }
     }
 
     pub fn scrub_message(msg: &mut MessageTextDto) {
@@ -101,6 +111,31 @@ impl SecretScrubber {
             *addr = Self::scrub_text(addr);
         }
         draft.body_text = Self::scrub_text(&draft.body_text);
+        if let Some(ref mut html) = draft.body_html {
+            *html = Self::scrub_text(html);
+        }
+        if let Some(ref mut note) = draft.ceo_feedback_note {
+            *note = Self::scrub_text(note);
+        }
+        for att in &mut draft.attachments {
+            att.filename = Self::scrub_text(&att.filename);
+        }
+    }
+
+    pub fn scrub_sender_profile(profile: &mut SenderProfileDto) {
+        profile.notes = Self::scrub_text(&profile.notes);
+    }
+
+    pub fn scrub_agent_action_log(entry: &mut AgentActionLogDto) {
+        entry.summary = Self::scrub_text(&entry.summary);
+        entry.rationale = Self::scrub_text(&entry.rationale);
+    }
+
+    pub fn scrub_feedback_item(item: &mut FeedbackItemDto) {
+        item.title = Self::scrub_text(&item.title);
+        if let Some(ref mut note) = item.ceo_feedback_note {
+            *note = Self::scrub_text(note);
+        }
     }
 }
 
@@ -108,7 +143,8 @@ impl SecretScrubber {
 mod tests {
     use super::*;
     use crate::domain::types::{
-        AttachmentMetaDto, DraftStatus, ProposedAction, ThreadSummaryDto,
+        AttachmentMetaDto, CeoReviewStatus, DraftBodyFormat, DraftKind, DraftStatus,
+        ProposedAction, ThreadSummaryDto,
     };
 
     fn sample_detail() -> ThreadDetailRes {
@@ -129,6 +165,16 @@ mod tests {
                 ai_priority: None,
                 proposed_action: ProposedAction::None,
                 ai_triage_note: None,
+                triage_category: None,
+                ai_summary: None,
+                ai_rationale: None,
+                ai_confidence: None,
+                action_due_at: None,
+                ai_triaged_msg_at: None,
+                last_sender_email: String::new(),
+                last_sender_domain: String::new(),
+                ceo_review_status: CeoReviewStatus::Unreviewed,
+                ceo_feedback_note: None,
                 total_size_bytes: 0,
                 labels: vec![],
             },
@@ -190,17 +236,28 @@ mod tests {
             to_addrs: vec!["\"OTP 1234\" <u@x.com>".into()],
             cc_addrs: vec!["\"Bearer tok_abc_123\" <c@x.com>".into()],
             body_text: "Click https://x.com/verify?token=secret99".into(),
+            body_format: DraftBodyFormat::Html,
+            body_html: Some("<p>Token ya29.a0AfB_secret_token_12345 OTP 654321</p>".into()),
+            attachments: vec![],
+            draft_kind: DraftKind::NewOrReply,
+            source_message_pk: None,
+            content_sha256: "abc".into(),
+            ceo_feedback_note: Some("Avoid OTP 998877".into()),
             has_external_recipient: true,
             status: DraftStatus::PendingCeo,
             created_by: "ai_agent".into(),
             gmail_sent_msg_id: None,
             updated_at: 1000,
+            send_policy_route: None,
+            policy_eligibility: None,
         };
         SecretScrubber::scrub_draft(&mut draft);
         assert!(!draft.subject.contains("ya29."));
         assert!(!draft.to_addrs[0].contains("1234"));
         assert!(!draft.cc_addrs[0].contains("tok_abc_123"));
         assert!(!draft.body_text.contains("secret99"));
+        assert!(!draft.body_html.as_deref().unwrap().contains("654321"));
+        assert!(!draft.ceo_feedback_note.as_deref().unwrap().contains("998877"));
     }
 
     #[test]

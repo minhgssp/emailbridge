@@ -1,5 +1,5 @@
 [Unit]
-Description=EmailBridge v4.2.0 Zero-Trust Gmail Bridge Daemon
+Description=EmailBridge v4.3.0 Zero-Trust Gmail Bridge Daemon
 After=network-online.target tailscaled.service
 Wants=network-online.target
 

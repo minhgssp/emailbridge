@@ -38,7 +38,12 @@ pub struct VaultData {
     pub tailscale_allowlist: Vec<String>,
     pub allowed_origin: String,
     pub trusted_internal_emails: Vec<String>,
+    #[serde(default)]
     pub ai_agent_token_sha256: String,
+    #[serde(default)]
+    pub ai_interactive_token_sha256: String,
+    #[serde(default)]
+    pub ai_background_token_sha256: String,
     pub ceo_passphrase_argon2: String,
     pub google_client_id: String,
     pub google_client_secret: String,
@@ -52,6 +57,8 @@ impl fmt::Debug for VaultData {
             .field("allowed_origin", &self.allowed_origin)
             .field("trusted_internal_emails", &self.trusted_internal_emails)
             .field("ai_agent_token_sha256", &"[REDACTED]")
+            .field("ai_interactive_token_sha256", &"[REDACTED]")
+            .field("ai_background_token_sha256", &"[REDACTED]")
             .field("ceo_passphrase_argon2", &"[REDACTED]")
             .field("google_client_id", &self.google_client_id)
             .field("google_client_secret", &"[REDACTED]")
